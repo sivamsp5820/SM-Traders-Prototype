@@ -1,0 +1,8 @@
+{
+  "name": "Remix SM Traders ERP",
+  "description": "Integrated manufacturing and trading ERP covering sales, separate dispatch, purchase, BOM production, inventory stock ledger, collections, follow-ups, double-entry accounting, and statements.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

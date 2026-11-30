@@ -1,0 +1,496 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* ============================================================================
+   Default / Theme 1: Swiss Ledger (Editorial Financial Authority)
+   ============================================================================ */
+:root,
+:root[data-ui-theme="swiss-ledger"] {
+  --erp-canvas: #faf9f6;
+  --erp-canvas-accent: radial-gradient(circle at 100% 0%, rgba(27, 94, 75, 0.03), transparent 42%);
+  --erp-surface: #ffffff;
+  --erp-drawer-bg: #ffffff;
+  --erp-surface-subtle: #f5f3ee;
+  --erp-surface-hover: #f7f5f0;
+  --erp-header-bg: rgba(255, 255, 255, 0.96);
+  --erp-header-blur: 0px;
+  --erp-border: #e5e0d8;
+  --erp-border-strong: #cfc8bc;
+  --erp-ink: #161a18;
+  --erp-ink-secondary: #434c47;
+  --erp-ink-muted: #69736d;
+  --erp-accent: #1b5e4b;
+  --erp-accent-hover: #14493a;
+  --erp-accent-soft: #edf6f2;
+  --erp-accent-fg: #ffffff;
+  --erp-rail: #141b18;
+  --erp-rail-surface: #1c2521;
+  --erp-rail-border: #25312c;
+  --erp-rail-ink: #f3f1ec;
+  --erp-rail-muted: #93a19a;
+  --erp-rail-active-bg: #1b5e4b;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: none;
+  --erp-radius-panel: 6px;
+  --erp-radius-control: 5px;
+  --erp-font-display: "Fraunces", Georgia, serif;
+  --erp-font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --erp-heading-tracking: -0.02em;
+}
+
+.dark[data-ui-theme="swiss-ledger"] {
+  --erp-canvas: #0d1210;
+  --erp-canvas-accent: radial-gradient(circle at 100% 0%, rgba(52, 168, 133, 0.06), transparent 42%);
+  --erp-surface: #131a17;
+  --erp-drawer-bg: #131a17;
+  --erp-surface-subtle: #19221e;
+  --erp-surface-hover: #1c2722;
+  --erp-header-bg: rgba(19, 26, 23, 0.96);
+  --erp-border: #25322c;
+  --erp-border-strong: #35473f;
+  --erp-ink: #f1efea;
+  --erp-ink-secondary: #b4bfb9;
+  --erp-ink-muted: #829189;
+  --erp-accent: #34a885;
+  --erp-accent-hover: #2c9273;
+  --erp-accent-soft: rgba(52, 168, 133, 0.14);
+  --erp-accent-fg: #09130f;
+  --erp-rail: #090d0b;
+  --erp-rail-surface: #131b18;
+  --erp-rail-border: #1e2a25;
+  --erp-rail-ink: #f1efea;
+  --erp-rail-muted: #87968e;
+  --erp-rail-active-bg: #23745b;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: none;
+}
+
+/* ============================================================================
+   Theme 2: Soft Architectural (Calm Modern SaaS Polish)
+   ============================================================================ */
+:root[data-ui-theme="architectural"] {
+  --erp-canvas: #f6f7fb;
+  --erp-canvas-accent: none;
+  --erp-surface: #ffffff;
+  --erp-drawer-bg: #ffffff;
+  --erp-surface-subtle: #f2f4f9;
+  --erp-surface-hover: #f5f7fc;
+  --erp-header-bg: rgba(255, 255, 255, 0.94);
+  --erp-header-blur: 6px;
+  --erp-border: #e4e7f0;
+  --erp-border-strong: #cfd5e3;
+  --erp-ink: #111625;
+  --erp-ink-secondary: #445069;
+  --erp-ink-muted: #6a768e;
+  --erp-accent: #3b5bdb;
+  --erp-accent-hover: #2f4bc0;
+  --erp-accent-soft: #eef2ff;
+  --erp-accent-fg: #ffffff;
+  --erp-rail: #111521;
+  --erp-rail-surface: #1b2234;
+  --erp-rail-border: #232c42;
+  --erp-rail-ink: #f1f4fb;
+  --erp-rail-muted: #8f9bb3;
+  --erp-rail-active-bg: #3b5bdb;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: 0 1px 2px rgba(17, 22, 37, 0.04), 0 8px 24px -10px rgba(17, 22, 37, 0.06);
+  --erp-radius-panel: 10px;
+  --erp-radius-control: 7px;
+  --erp-font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --erp-heading-tracking: -0.025em;
+}
+
+.dark[data-ui-theme="architectural"] {
+  --erp-canvas: #0b0f18;
+  --erp-surface: #121826;
+  --erp-drawer-bg: #121826;
+  --erp-surface-subtle: #182032;
+  --erp-surface-hover: #1c253a;
+  --erp-header-bg: rgba(18, 24, 38, 0.92);
+  --erp-border: #232d42;
+  --erp-border-strong: #32405c;
+  --erp-ink: #eef2fa;
+  --erp-ink-secondary: #a8b4cb;
+  --erp-ink-muted: #7c8aa3;
+  --erp-accent: #6c8cff;
+  --erp-accent-hover: #5878f0;
+  --erp-accent-soft: rgba(108, 140, 255, 0.14);
+  --erp-accent-fg: #090e1a;
+  --erp-rail: #080b12;
+  --erp-rail-surface: #131a29;
+  --erp-rail-border: #1d2638;
+  --erp-rail-ink: #eef2fa;
+  --erp-rail-muted: #8290a8;
+  --erp-rail-active-bg: #3b5bdb;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: 0 2px 12px rgba(0, 0, 0, 0.25);
+}
+
+/* ============================================================================
+   Theme 3: Warm Nordic Industrial (Craft Manufacturing Elegance)
+   ============================================================================ */
+:root[data-ui-theme="nordic-industrial"] {
+  --erp-canvas: #f4f2ec;
+  --erp-canvas-accent: none;
+  --erp-surface: #fcfbf8;
+  --erp-drawer-bg: #fcfbf8;
+  --erp-surface-subtle: #efece4;
+  --erp-surface-hover: #f3f0e8;
+  --erp-header-bg: rgba(252, 251, 248, 0.96);
+  --erp-header-blur: 0px;
+  --erp-border: #dfd9cd;
+  --erp-border-strong: #c8c0b1;
+  --erp-ink: #1e1c19;
+  --erp-ink-secondary: #4e4941;
+  --erp-ink-muted: #736c62;
+  --erp-accent: #9a4d2a;
+  --erp-accent-hover: #7f3e21;
+  --erp-accent-soft: #f9efe9;
+  --erp-accent-fg: #ffffff;
+  --erp-rail: #1c1b19;
+  --erp-rail-surface: #282623;
+  --erp-rail-border: #33302c;
+  --erp-rail-ink: #f5f2eb;
+  --erp-rail-muted: #a69e92;
+  --erp-rail-active-bg: #9a4d2a;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: 0 1px 0 rgba(30, 28, 25, 0.04);
+  --erp-radius-panel: 6px;
+  --erp-radius-control: 5px;
+  --erp-font-display: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --erp-heading-tracking: -0.02em;
+}
+
+.dark[data-ui-theme="nordic-industrial"] {
+  --erp-canvas: #12110f;
+  --erp-surface: #1a1816;
+  --erp-drawer-bg: #1a1816;
+  --erp-surface-subtle: #22201d;
+  --erp-surface-hover: #272420;
+  --erp-header-bg: rgba(26, 24, 22, 0.96);
+  --erp-border: #2f2c27;
+  --erp-border-strong: #423e38;
+  --erp-ink: #f3f0ea;
+  --erp-ink-secondary: #bab3a8;
+  --erp-ink-muted: #8f877b;
+  --erp-accent: #d97b4e;
+  --erp-accent-hover: #c66a3e;
+  --erp-accent-soft: rgba(217, 123, 78, 0.15);
+  --erp-accent-fg: #140e0a;
+  --erp-rail: #0c0b0a;
+  --erp-rail-surface: #1b1916;
+  --erp-rail-border: #282521;
+  --erp-rail-ink: #f3f0ea;
+  --erp-rail-muted: #968e82;
+  --erp-rail-active-bg: #9a4d2a;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: none;
+}
+
+/* ============================================================================
+   Theme 4: Obsidian Executive (Luxury Dark-First Precision)
+   ============================================================================ */
+:root[data-ui-theme="obsidian-executive"],
+.dark[data-ui-theme="obsidian-executive"] {
+  --erp-canvas: #090c10;
+  --erp-canvas-accent: radial-gradient(circle at 88% 0%, rgba(201, 169, 110, 0.06), transparent 40%);
+  --erp-surface: #11161f;
+  --erp-drawer-bg: #11161f;
+  --erp-surface-subtle: #161d29;
+  --erp-surface-hover: #1a2331;
+  --erp-header-bg: rgba(13, 17, 25, 0.92);
+  --erp-header-blur: 10px;
+  --erp-border: #202837;
+  --erp-border-strong: #313d52;
+  --erp-ink: #f2efe9;
+  --erp-ink-secondary: #adb6c4;
+  --erp-ink-muted: #7c8798;
+  --erp-accent: #c9a96e;
+  --erp-accent-hover: #b89657;
+  --erp-accent-soft: rgba(201, 169, 110, 0.14);
+  --erp-accent-fg: #0b0e13;
+  --erp-rail: #07090d;
+  --erp-rail-surface: #121722;
+  --erp-rail-border: #1a2130;
+  --erp-rail-ink: #f2efe9;
+  --erp-rail-muted: #818c9e;
+  --erp-rail-active-bg: #c9a96e;
+  --erp-rail-active-fg: #0b0e13;
+  --erp-shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.03), 0 12px 28px -12px rgba(0, 0, 0, 0.55);
+  --erp-radius-panel: 8px;
+  --erp-radius-control: 6px;
+  --erp-font-display: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --erp-heading-tracking: -0.02em;
+}
+
+/* ============================================================================
+   Theme 5: Satin & Translucent Depth (Modern Tactile Polish)
+   ============================================================================ */
+:root[data-ui-theme="satin-depth"] {
+  --erp-canvas: #edf3f7;
+  --erp-canvas-accent:
+    radial-gradient(circle at 0% 0%, rgba(14, 116, 144, 0.08), transparent 38%),
+    radial-gradient(circle at 100% 100%, rgba(15, 118, 110, 0.06), transparent 42%);
+  --erp-surface: rgba(255, 255, 255, 0.84);
+  --erp-drawer-bg: rgba(255, 255, 255, 0.97);
+  --erp-surface-subtle: rgba(241, 246, 250, 0.85);
+  --erp-surface-hover: rgba(240, 247, 251, 0.92);
+  --erp-header-bg: rgba(255, 255, 255, 0.72);
+  --erp-header-blur: 16px;
+  --erp-border: rgba(148, 169, 188, 0.32);
+  --erp-border-strong: rgba(100, 128, 152, 0.45);
+  --erp-ink: #0f1a24;
+  --erp-ink-secondary: #3c5064;
+  --erp-ink-muted: #60758a;
+  --erp-accent: #0e7490;
+  --erp-accent-hover: #155e75;
+  --erp-accent-soft: rgba(14, 116, 144, 0.1);
+  --erp-accent-fg: #ffffff;
+  --erp-rail: rgba(13, 24, 35, 0.94);
+  --erp-rail-surface: rgba(255, 255, 255, 0.08);
+  --erp-rail-border: rgba(148, 180, 206, 0.16);
+  --erp-rail-ink: #f0f6fa;
+  --erp-rail-muted: #8ea5ba;
+  --erp-rail-active-bg: #0e7490;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: 0 2px 10px rgba(15, 26, 36, 0.04), 0 12px 30px -14px rgba(14, 116, 144, 0.1);
+  --erp-radius-panel: 12px;
+  --erp-radius-control: 8px;
+  --erp-font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --erp-heading-tracking: -0.02em;
+}
+
+.dark[data-ui-theme="satin-depth"] {
+  --erp-canvas: #09121a;
+  --erp-canvas-accent:
+    radial-gradient(circle at 0% 0%, rgba(34, 211, 238, 0.08), transparent 38%),
+    radial-gradient(circle at 100% 100%, rgba(20, 184, 166, 0.06), transparent 42%);
+  --erp-surface: rgba(16, 28, 39, 0.8);
+  --erp-drawer-bg: rgba(14, 24, 34, 0.97);
+  --erp-surface-subtle: rgba(22, 37, 51, 0.82);
+  --erp-surface-hover: rgba(27, 45, 62, 0.86);
+  --erp-header-bg: rgba(13, 24, 35, 0.72);
+  --erp-header-blur: 16px;
+  --erp-border: rgba(108, 146, 176, 0.22);
+  --erp-border-strong: rgba(130, 172, 204, 0.34);
+  --erp-ink: #eaf2f8;
+  --erp-ink-secondary: #a1b8cc;
+  --erp-ink-muted: #7690a7;
+  --erp-accent: #22d3ee;
+  --erp-accent-hover: #06b6d4;
+  --erp-accent-soft: rgba(34, 211, 238, 0.14);
+  --erp-accent-fg: #06141c;
+  --erp-rail: rgba(7, 15, 22, 0.94);
+  --erp-rail-surface: rgba(255, 255, 255, 0.07);
+  --erp-rail-border: rgba(108, 146, 176, 0.16);
+  --erp-rail-ink: #eaf2f8;
+  --erp-rail-muted: #7c97ae;
+  --erp-rail-active-bg: #0e7490;
+  --erp-rail-active-fg: #ffffff;
+  --erp-shadow-panel: 0 8px 28px -12px rgba(0, 0, 0, 0.45);
+}
+
+/* ============================================================================
+   Base Typography & Semantic Helpers
+   ============================================================================ */
+@layer base {
+  html,
+  body {
+    font-family: var(--erp-font-sans);
+    background-color: var(--erp-canvas);
+    color: var(--erp-ink);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--erp-font-display);
+    letter-spacing: var(--erp-heading-tracking);
+    text-wrap: balance;
+  }
+
+  .num {
+    font-family: var(--erp-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dark body,
+  .dark {
+    letter-spacing: 0.008em;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--erp-accent);
+    outline-offset: 2px;
+  }
+}
+
+.erp-canvas {
+  background-color: var(--erp-canvas);
+  background-image: var(--erp-canvas-accent);
+  color: var(--erp-ink);
+}
+
+.erp-surface {
+  background-color: var(--erp-surface);
+  border-color: var(--erp-border);
+  box-shadow: var(--erp-shadow-panel);
+  border-radius: var(--erp-radius-panel);
+}
+
+.erp-drawer-surface {
+  background-color: var(--erp-drawer-bg);
+  border-color: var(--erp-border);
+  backdrop-filter: blur(20px);
+}
+
+[data-ui-theme="satin-depth"] .erp-surface {
+  backdrop-filter: blur(12px);
+}
+
+.erp-surface-subtle {
+  background-color: var(--erp-surface-subtle);
+  border-color: var(--erp-border);
+}
+
+.erp-header {
+  background-color: var(--erp-header-bg);
+  border-color: var(--erp-border);
+  backdrop-filter: blur(var(--erp-header-blur));
+}
+
+.erp-rail {
+  background-color: var(--erp-rail);
+  border-color: var(--erp-rail-border);
+  color: var(--erp-rail-ink);
+}
+
+[data-ui-theme="satin-depth"] .erp-rail {
+  backdrop-filter: blur(16px);
+}
+
+.erp-accent-btn {
+  background-color: var(--erp-accent);
+  color: var(--erp-accent-fg);
+  border-radius: var(--erp-radius-control);
+}
+
+.erp-accent-btn:hover {
+  background-color: var(--erp-accent-hover);
+}
+
+.erp-accent-text {
+  color: var(--erp-accent);
+}
+
+.erp-accent-soft {
+  background-color: var(--erp-accent-soft);
+  color: var(--erp-accent);
+}
+
+.erp-border {
+  border-color: var(--erp-border);
+}
+
+/* ============================================================================
+   Global Row Density Toggle (Comfortable vs Compact Accounting Mode)
+   ============================================================================ */
+:root[data-density="compact"] main table thead th {
+  padding-top: 0.4rem;
+  padding-bottom: 0.4rem;
+  font-size: 11px;
+}
+
+:root[data-density="compact"] main table tbody td {
+  padding-top: 0.375rem;
+  padding-bottom: 0.375rem;
+  line-height: 1.25;
+}
+
+/* ============================================================================
+   Compositor-Only Micro-Animations
+   ============================================================================ */
+@keyframes erpFadeSettle {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes erpDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.erp-view-enter {
+  animation: erpFadeSettle 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.erp-drawer-enter {
+  animation: erpDrawerSlideIn 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
