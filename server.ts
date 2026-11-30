@@ -6,7 +6,7 @@ import { createServer as createViteServer } from 'vite';
 import { createCoreRouter } from './src/server/routesCore';
 import { createOpsRouter } from './src/server/routesOps';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
