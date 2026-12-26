@@ -50,7 +50,8 @@ import type {
   UserSession,
 } from './shared/types';
 import { AppearancePopover } from './components/AppearancePopover';
-import { PrintModal, type PrintDocumentPayload } from './components/PrintModal';
+import { FirstTimeSetup } from './components/FirstTimeSetup';
+import { PrintModal, type PrintCompanyProfile, type PrintDocumentPayload } from './components/PrintModal';
 import { CommandPalette } from './components/CommandPalette';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ToastProvider, useToast } from './components/ToastProvider';
@@ -271,6 +272,29 @@ function AppShell() {
     reports: true,
   });
   const [printDoc, setPrintDoc] = useState<PrintDocumentPayload | null>(null);
+  const [authMode, setAuthMode] = useState<'loading' | 'setup' | 'login'>('loading');
+  const [setupSettings, setSetupSettings] = useState<Record<string, string>>({});
+  const [companyProfile, setCompanyProfile] = useState<PrintCompanyProfile>({});
+
+  const applyCompanySettings = (s: Record<string, string>) => {
+    setSetupSettings(s);
+    setCompanyProfile({
+      name: s.company_name || 'SM Traders',
+      tagline: s.company_tagline || 'Manufacturer of Asafoetida',
+      tamilTagline: s.company_tamil_tagline || 'கூட்டு பெருங்காயம் உற்பத்தியாளர்',
+      thirukkural: s.thirukkural_quote,
+      address: s.company_address,
+      gstin: s.company_gstin,
+      phone: s.company_phone,
+      email: s.company_email,
+      bankName: s.bank_name,
+      bankAccountName: s.bank_account_name,
+      bankAccountNumber: s.bank_account_number,
+      bankIfsc: s.bank_ifsc,
+      gpayNumber: s.gpay_number,
+      jurisdiction: s.jurisdiction_text,
+    });
+  };
 
   const effectiveDark = resolveEffectiveDarkMode(uiTheme, darkMode);
 
@@ -449,6 +473,14 @@ function AppShell() {
   useEffect(() => {
     const init = async () => {
       try {
+        const status = await apiRequest<{ setupCompleted: boolean; settings: Record<string, string> }>(
+          '/auth/setup-status'
+        );
+        applyCompanySettings(status.settings || {});
+        if (!status.setupCompleted) {
+          setAuthMode('setup');
+          return;
+        }
         const s = await apiRequest<UserSession>('/auth/bootstrap', { method: 'POST' });
         setAuthToken(s.token);
         setSession(s);
@@ -495,6 +527,21 @@ function AppShell() {
   }
 
   if (!session) {
+    if (authMode === 'setup' || authMode === 'login') {
+      return (
+        <FirstTimeSetup
+          mode={authMode}
+          initialSettings={setupSettings}
+          onSwitchMode={(next) => setAuthMode(next)}
+          onAuthenticated={async (nextSession, updatedSettings) => {
+            if (updatedSettings) applyCompanySettings({ ...setupSettings, ...updatedSettings });
+            setAuthToken(nextSession.token);
+            setSession(nextSession);
+            await loadStaffUsers();
+          }}
+        />
+      );
+    }
     return (
       <div className="min-h-screen flex items-center justify-center erp-canvas">
         <p className="text-sm font-medium text-[var(--erp-ink-muted)]">
@@ -528,8 +575,8 @@ function AppShell() {
             </svg>
           </span>
           {!sidebarCollapsed && (
-            <span className="text-[15px] font-extrabold tracking-tight text-[var(--erp-rail-ink)] whitespace-nowrap block">
-              SM Traders
+            <span className="text-[15px] font-extrabold tracking-tight text-[var(--erp-rail-ink)] whitespace-nowrap block truncate max-w-[155px]">
+              {companyProfile.name || 'SM Traders'}
             </span>
           )}
         </button>
@@ -657,15 +704,30 @@ function AppShell() {
               {session.user.role} · FY 2026-27
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShortcutsOpen(true)}
-            aria-label="Open keyboard shortcuts"
-            title="Keyboard shortcuts (?)"
-            className="p-1.5 rounded-md text-[var(--erp-rail-muted)] hover:text-[var(--erp-rail-ink)] hover:bg-[var(--erp-rail-surface)] transition-colors cursor-pointer shrink-0"
-          >
-            <Keyboard className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label="Open keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              className="p-1.5 rounded-md text-[var(--erp-rail-muted)] hover:text-[var(--erp-rail-ink)] hover:bg-[var(--erp-rail-surface)] transition-colors cursor-pointer"
+            >
+              <Keyboard className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthToken('');
+                setSession(null);
+                setAuthMode('login');
+              }}
+              aria-label="Sign out"
+              title="Sign out"
+              className="px-2 py-1 rounded-md text-[10px] font-semibold text-[var(--erp-rail-muted)] hover:text-[var(--erp-rail-ink)] hover:bg-[var(--erp-rail-surface)] transition-colors cursor-pointer"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -713,7 +775,7 @@ function AppShell() {
       </AnimatePresence>
 
       {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className={`flex-1 flex flex-col min-w-0 ${printDoc ? 'no-print' : ''}`}>
         {/* Top Bar */}
         <header className="h-14 erp-header border-b px-4 lg:px-6 flex items-center justify-between gap-3 sticky top-0 z-20 no-print">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -944,7 +1006,10 @@ function AppShell() {
         onOpenShortcuts={() => setShortcutsOpen(true)}
       />
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <PrintModal doc={printDoc} onClose={() => setPrintDoc(null)} />
+      <PrintModal
+        doc={printDoc ? { ...printDoc, company: { ...companyProfile, ...(printDoc.company || {}) } } : null}
+        onClose={() => setPrintDoc(null)}
+      />
     </div>
   );
 }

@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+.agents/
+.agent/
+.gemini/
+.claude/
+rules/

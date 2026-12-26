@@ -389,8 +389,8 @@ export function AccountsView({
               </div>
               <table className="w-full text-xs">
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {je.lines.map((l) => (
-                    <tr key={l.id}>
+                  {je.lines.map((l, idx) => (
+                    <tr key={l.id ?? `${je.id}-${idx}`}>
                       <td className="py-2 px-4 num text-slate-500 dark:text-slate-400 w-20">{l.account_code}</td>
                       <td className="py-2 px-4 font-medium text-slate-900 dark:text-slate-100">
                         {l.account_name}
@@ -430,8 +430,8 @@ export function AccountsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {statements.trialBalance.map((r) => (
-                  <tr key={r.code}>
+                {statements.trialBalance.map((r, idx) => (
+                  <tr key={r.code ?? `tb-${idx}`}>
                     <td className="py-2 px-4 num text-slate-600 dark:text-slate-400">{r.code}</td>
                     <td className="py-2 px-4 font-medium text-slate-900 dark:text-slate-100">{r.name}</td>
                     <td className="py-2 px-4 text-slate-500 dark:text-slate-400">{r.account_type}</td>
@@ -462,15 +462,15 @@ export function AccountsView({
               </h2>
               <div className="space-y-1.5 text-xs">
                 <p className="font-semibold text-slate-600 dark:text-slate-400">Income</p>
-                {statements.profitAndLoss.incomeAccounts.map((a) => (
-                  <div key={a.code} className="flex justify-between">
+                {statements.profitAndLoss.incomeAccounts.map((a, idx) => (
+                  <div key={a.code ?? `inc-${idx}`} className="flex justify-between">
                     <span>{a.name}</span>
                     <span className="num font-medium">{formatINR(a.amount)}</span>
                   </div>
                 ))}
                 <p className="font-semibold text-slate-600 dark:text-slate-400 pt-2">Expenses</p>
-                {statements.profitAndLoss.expenseAccounts.map((a) => (
-                  <div key={a.code} className="flex justify-between">
+                {statements.profitAndLoss.expenseAccounts.map((a, idx) => (
+                  <div key={a.code ?? `exp-${idx}`} className="flex justify-between">
                     <span>{a.name}</span>
                     <span className="num font-medium">{formatINR(a.amount)}</span>
                   </div>
@@ -478,9 +478,8 @@ export function AccountsView({
                 <div className="flex justify-between pt-3 border-t border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-slate-100">
                   <span>Net Profit / (Loss)</span>
                   <span
-                    className={`num ${
-                      statements.profitAndLoss.netProfit >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'
-                    }`}
+                    className={`num ${statements.profitAndLoss.netProfit >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'
+                      }`}
                   >
                     {formatINR(statements.profitAndLoss.netProfit)}
                   </span>
@@ -495,8 +494,8 @@ export function AccountsView({
               </div>
               <div className="space-y-1.5 text-xs">
                 <p className="font-semibold text-slate-600 dark:text-slate-400">Assets</p>
-                {statements.balanceSheet.assets.map((a) => (
-                  <div key={a.code} className="flex justify-between">
+                {statements.balanceSheet.assets.map((a, idx) => (
+                  <div key={a.code ?? `ast-${idx}`} className="flex justify-between">
                     <span>{a.name}</span>
                     <span className="num font-medium">{formatINR(a.amount)}</span>
                   </div>
@@ -507,14 +506,14 @@ export function AccountsView({
                 </div>
 
                 <p className="font-semibold text-slate-600 dark:text-slate-400 pt-2">Liabilities & Equity</p>
-                {statements.balanceSheet.liabilities.map((a) => (
-                  <div key={a.code} className="flex justify-between">
+                {statements.balanceSheet.liabilities.map((a, idx) => (
+                  <div key={a.code ?? `lia-${idx}`} className="flex justify-between">
                     <span>{a.name}</span>
                     <span className="num font-medium">{formatINR(a.amount)}</span>
                   </div>
                 ))}
-                {statements.balanceSheet.equity.map((a) => (
-                  <div key={a.code} className="flex justify-between">
+                {statements.balanceSheet.equity.map((a, idx) => (
+                  <div key={a.code ?? `eq-${idx}`} className="flex justify-between">
                     <span>{a.name}</span>
                     <span className="num font-medium">{formatINR(a.amount)}</span>
                   </div>

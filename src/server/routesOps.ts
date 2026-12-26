@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   calculateBomRequirements,
   fromPaise,
@@ -28,11 +28,16 @@ import {
 
 export function createOpsRouter() {
   const router = express.Router();
+  const wrap =
+    (fn: (req: AuthedRequest, res: Response, next: NextFunction) => unknown) =>
+    (req: Request, res: Response, next: NextFunction) => {
+      Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+    };
+
 
   // --- MANUFACTURING: BOMs & PRODUCTION ORDERS ---
-  router.get('/boms', authMiddleware, (_req, res) => {
-    const boms = db
-      .prepare(
+  router.get('/boms', authMiddleware, wrap(async (_req, res) => {
+    const boms = await db.prepare(
         `SELECT b.*, pr.product_name as finished_product_name, pr.product_code as finished_product_code
          FROM boms b
          JOIN products pr ON pr.id = b.finished_product_id
@@ -42,16 +47,17 @@ export function createOpsRouter() {
 
     const itemStmt = db.prepare(
       `SELECT bi.*, pr.product_code, pr.product_name, pr.purchase_price, u.name as unit_name,
-              COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.product_id = bi.raw_material_id), 0) as available_stock
+              COALESCE(sb_agg.available_stock, 0) as available_stock
        FROM bom_items bi
        JOIN products pr ON pr.id = bi.raw_material_id
        JOIN units u ON u.id = pr.unit_id
+       LEFT JOIN (SELECT product_id, SUM(quantity) as available_stock FROM stock_balances GROUP BY product_id) sb_agg ON sb_agg.product_id = bi.raw_material_id
        WHERE bi.bom_id = ?`
     );
-    res.json(boms.map((b) => ({ ...b, items: itemStmt.all(b.id) })));
-  });
+    res.json(await Promise.all(boms.map(async (b) => ({ ...b, items: await itemStmt.all(b.id) }))));
+  }));
 
-  router.post('/boms', authMiddleware, requirePerm('manufacturing.write'), (req: AuthedRequest, res) => {
+  router.post('/boms', authMiddleware, requirePerm('manufacturing.write'), wrap(async (req: AuthedRequest, res) => {
     const { bom_code, finished_product_id, version, output_quantity, effective_date, items } = req.body as {
       bom_code: string;
       finished_product_id: number;
@@ -65,9 +71,8 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const r = await db.prepare(
             `INSERT INTO boms (bom_code, finished_product_id, version, output_quantity, effective_date, is_active, created_at)
              VALUES (?, ?, ?, ?, ?, 1, ?)`
           )
@@ -85,20 +90,19 @@ export function createOpsRouter() {
         );
         for (const it of items) {
           if (Number(it.quantity_required) <= 0) throw new Error('Component quantity must be positive');
-          ins.run(bomId, it.raw_material_id, Number(it.quantity_required), Number(it.wastage_percent || 0));
+          await ins.run(bomId, it.raw_material_id, Number(it.quantity_required), Number(it.wastage_percent || 0));
         }
-        recordAudit(req.authUser!.name, 'CREATE', 'Manufacturing', bom_code.trim().toUpperCase(), `Created BOM with ${items.length} components`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Manufacturing', bom_code.trim().toUpperCase(), `Created BOM with ${items.length} components`);
         return bomId;
       });
-      res.status(201).json({ id: tx() });
+      res.status(201).json({ id: await tx() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/production-orders', authMiddleware, (_req, res) => {
-    const orders = db
-      .prepare(
+  router.get('/production-orders', authMiddleware, wrap(async (_req, res) => {
+    const orders = await db.prepare(
         `SELECT po.*, pr.product_name as finished_product_name, pr.product_code as finished_product_code,
                 b.bom_code, b.output_quantity as bom_output_qty, w.name as warehouse_name
          FROM production_orders po
@@ -112,15 +116,16 @@ export function createOpsRouter() {
     const bomItemsStmt = db.prepare(
       `SELECT bi.raw_material_id, bi.quantity_required, bi.wastage_percent,
               pr.product_code, pr.product_name, pr.purchase_price, u.name as unit_name,
-              COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.product_id = bi.raw_material_id), 0) as available_stock
+              COALESCE(sb_agg.available_stock, 0) as available_stock
        FROM bom_items bi
        JOIN products pr ON pr.id = bi.raw_material_id
        JOIN units u ON u.id = pr.unit_id
+       LEFT JOIN (SELECT product_id, SUM(quantity) as available_stock FROM stock_balances GROUP BY product_id) sb_agg ON sb_agg.product_id = bi.raw_material_id
        WHERE bi.bom_id = ?`
     );
 
-    const enriched = orders.map((o) => {
-      const bItems = bomItemsStmt.all(o.bom_id) as Array<{
+    const enriched = await Promise.all(orders.map(async (o) => {
+      const bItems = (await bomItemsStmt.all(o.bom_id)) as Array<{
         raw_material_id: number;
         quantity_required: number;
         wastage_percent: number;
@@ -141,17 +146,15 @@ export function createOpsRouter() {
           unit_cost: bi.purchase_price,
         }))
       );
-      const requirements = bItems.map((bi, idx) => {
+      const requirements = await Promise.all(bItems.map(async (bi, idx) => {
         const issued = (
-          db
-            .prepare(
+          await db.prepare(
               'SELECT COALESCE(SUM(quantity), 0) as q FROM material_issues WHERE production_order_id = ? AND raw_material_id = ?'
             )
             .get(o.id, bi.raw_material_id) as { q: number }
         ).q;
         const returned = (
-          db
-            .prepare(
+          await db.prepare(
               'SELECT COALESCE(SUM(quantity), 0) as q FROM material_returns WHERE production_order_id = ? AND raw_material_id = ?'
             )
             .get(o.id, bi.raw_material_id) as { q: number }
@@ -167,14 +170,14 @@ export function createOpsRouter() {
           available_qty: roundQty(bi.available_stock),
           unit_cost: bi.purchase_price,
         };
-      });
+      }));
       return { ...o, requirements };
-    });
+    }));
 
     res.json(enriched);
-  });
+  }));
 
-  router.post('/production-orders', authMiddleware, requirePerm('manufacturing.write'), (req: AuthedRequest, res) => {
+  router.post('/production-orders', authMiddleware, requirePerm('manufacturing.write'), wrap(async (req: AuthedRequest, res) => {
     const { bom_id, warehouse_id, planned_quantity, planned_start_date, planned_completion_date, responsible_user, notes } =
       req.body as {
         bom_id: number;
@@ -189,15 +192,14 @@ export function createOpsRouter() {
       res.status(400).json({ error: 'BOM and positive planned quantity are required' });
       return;
     }
-    const bom = db.prepare('SELECT * FROM boms WHERE id = ?').get(bom_id) as
+    const bom = await db.prepare('SELECT * FROM boms WHERE id = ?').get(bom_id) as
       | { id: number; finished_product_id: number; output_quantity: number }
       | undefined;
     if (!bom) {
       res.status(404).json({ error: 'BOM not found' });
       return;
     }
-    const bomItems = db
-      .prepare(
+    const bomItems = await db.prepare(
         `SELECT bi.raw_material_id, bi.quantity_required, bi.wastage_percent, pr.purchase_price
          FROM bom_items bi JOIN products pr ON pr.id = bi.raw_material_id WHERE bi.bom_id = ?`
       )
@@ -221,10 +223,9 @@ export function createOpsRouter() {
     );
     const estCost = fromPaise(reqs.reduce((sum, r) => sum + toPaise(r.estimated_cost), 0));
 
-    const tx = db.transaction(() => {
-      const prodNo = nextDocNumber('PRODUCTION_ORDER');
-      const r = db
-        .prepare(
+    const tx = db.transaction(async () => {
+      const prodNo = await nextDocNumber('PRODUCTION_ORDER');
+      const r = await db.prepare(
           `INSERT INTO production_orders (
             production_number, finished_product_id, bom_id, warehouse_id, planned_quantity,
             completed_quantity, rejected_quantity, wastage_quantity,
@@ -245,13 +246,13 @@ export function createOpsRouter() {
           notes || '',
           new Date().toISOString()
         );
-      recordAudit(req.authUser!.name, 'CREATE', 'Manufacturing', prodNo, `Created production order for qty ${planned_quantity}`);
+      await recordAudit(req.authUser!.name, 'CREATE', 'Manufacturing', prodNo, `Created production order for qty ${planned_quantity}`);
       return { id: Number(r.lastInsertRowid), production_number: prodNo };
     });
-    res.status(201).json(tx());
-  });
+    res.status(201).json(await tx());
+  }));
 
-  router.post('/production-orders/:id/issue', authMiddleware, requirePerm('manufacturing.write'), (req: AuthedRequest, res) => {
+  router.post('/production-orders/:id/issue', authMiddleware, requirePerm('manufacturing.write'), wrap(async (req: AuthedRequest, res) => {
     const orderId = Number(req.params.id);
     const { raw_material_id, warehouse_id, quantity, issue_date, remarks } = req.body as {
       raw_material_id: number;
@@ -265,18 +266,17 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const order = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(orderId) as
+      const tx = db.transaction(async () => {
+        const order = await db.prepare('SELECT * FROM production_orders WHERE id = ?').get(orderId) as
           | { id: number; production_number: string; actual_start_date: string | null }
           | undefined;
         if (!order) throw new Error('Production order not found');
-        const mat = db.prepare('SELECT purchase_price FROM products WHERE id = ?').get(raw_material_id) as
+        const mat = await db.prepare('SELECT purchase_price FROM products WHERE id = ?').get(raw_material_id) as
           | { purchase_price: number }
           | undefined;
         const unitCost = mat?.purchase_price ?? 0;
-        const issueNo = nextDocNumber('MATERIAL_ISSUE');
-        const r = db
-          .prepare(
+        const issueNo = await nextDocNumber('MATERIAL_ISSUE');
+        const r = await db.prepare(
             `INSERT INTO material_issues (issue_number, production_order_id, raw_material_id, warehouse_id, quantity, unit_cost, issue_date, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -294,7 +294,7 @@ export function createOpsRouter() {
           );
         const issueId = Number(r.lastInsertRowid);
 
-        postStockMovement({
+        await postStockMovement({
           product_id: raw_material_id,
           warehouse_id,
           transaction_type: 'Material Issue',
@@ -308,7 +308,7 @@ export function createOpsRouter() {
         });
 
         const addCost = fromPaise(Math.round(Number(quantity) * toPaise(unitCost)));
-        db.prepare(
+        await db.prepare(
           `UPDATE production_orders
            SET actual_cost = actual_cost + ?,
                actual_start_date = COALESCE(actual_start_date, ?),
@@ -316,16 +316,16 @@ export function createOpsRouter() {
            WHERE id = ?`
         ).run(addCost, issue_date || '2026-11-29', orderId);
 
-        recordAudit(req.authUser!.name, 'MATERIAL_ISSUE', 'Manufacturing', issueNo, `Issued qty ${quantity} to ${order.production_number}`);
+        await recordAudit(req.authUser!.name, 'MATERIAL_ISSUE', 'Manufacturing', issueNo, `Issued qty ${quantity} to ${order.production_number}`);
         return { issue_number: issueNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.post('/production-orders/:id/return', authMiddleware, requirePerm('manufacturing.write'), (req: AuthedRequest, res) => {
+  router.post('/production-orders/:id/return', authMiddleware, requirePerm('manufacturing.write'), wrap(async (req: AuthedRequest, res) => {
     const orderId = Number(req.params.id);
     const { raw_material_id, warehouse_id, quantity, return_date, remarks } = req.body as {
       raw_material_id: number;
@@ -339,14 +339,13 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const order = db.prepare('SELECT production_number FROM production_orders WHERE id = ?').get(orderId) as
+      const tx = db.transaction(async () => {
+        const order = await db.prepare('SELECT production_number FROM production_orders WHERE id = ?').get(orderId) as
           | { production_number: string }
           | undefined;
         if (!order) throw new Error('Production order not found');
-        const retNo = nextDocNumber('MATERIAL_RETURN');
-        const r = db
-          .prepare(
+        const retNo = await nextDocNumber('MATERIAL_RETURN');
+        const r = await db.prepare(
             `INSERT INTO material_returns (return_number, production_order_id, raw_material_id, warehouse_id, quantity, return_date, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -361,7 +360,7 @@ export function createOpsRouter() {
             req.authUser!.name,
             new Date().toISOString()
           );
-        postStockMovement({
+        await postStockMovement({
           product_id: raw_material_id,
           warehouse_id,
           transaction_type: 'Material Return',
@@ -373,16 +372,16 @@ export function createOpsRouter() {
           remarks: remarks || `Returned from ${order.production_number}`,
           created_by: req.authUser!.name,
         });
-        recordAudit(req.authUser!.name, 'MATERIAL_RETURN', 'Manufacturing', retNo, `Returned qty ${quantity} from ${order.production_number}`);
+        await recordAudit(req.authUser!.name, 'MATERIAL_RETURN', 'Manufacturing', retNo, `Returned qty ${quantity} from ${order.production_number}`);
         return { return_number: retNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.post('/production-orders/:id/receipt', authMiddleware, requirePerm('manufacturing.write'), (req: AuthedRequest, res) => {
+  router.post('/production-orders/:id/receipt', authMiddleware, requirePerm('manufacturing.write'), wrap(async (req: AuthedRequest, res) => {
     const orderId = Number(req.params.id);
     const { accepted_quantity, rejected_quantity, wastage_quantity, labour_overhead_cost, warehouse_id, receipt_date, remarks } =
       req.body as {
@@ -399,8 +398,8 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const order = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(orderId) as
+      const tx = db.transaction(async () => {
+        const order = await db.prepare('SELECT * FROM production_orders WHERE id = ?').get(orderId) as
           | {
               id: number;
               production_number: string;
@@ -412,9 +411,8 @@ export function createOpsRouter() {
           | undefined;
         if (!order) throw new Error('Production order not found');
         const targetWh = Number(warehouse_id || order.warehouse_id);
-        const rcpNo = nextDocNumber('PRODUCTION_RECEIPT');
-        const r = db
-          .prepare(
+        const rcpNo = await nextDocNumber('PRODUCTION_RECEIPT');
+        const r = await db.prepare(
             `INSERT INTO production_receipts (
               receipt_number, production_order_id, finished_product_id, warehouse_id,
               accepted_quantity, rejected_quantity, wastage_quantity, labour_overhead_cost,
@@ -436,7 +434,7 @@ export function createOpsRouter() {
             new Date().toISOString()
           );
 
-        postStockMovement({
+        await postStockMovement({
           product_id: order.finished_product_id,
           warehouse_id: targetWh,
           transaction_type: 'Production Receipt',
@@ -451,7 +449,7 @@ export function createOpsRouter() {
 
         const newCompleted = roundQty(order.completed_quantity + Number(accepted_quantity));
         const isDone = newCompleted + 0.0001 >= order.planned_quantity;
-        db.prepare(
+        await db.prepare(
           `UPDATE production_orders
            SET completed_quantity = ?,
                rejected_quantity = rejected_quantity + ?,
@@ -471,7 +469,7 @@ export function createOpsRouter() {
           orderId
         );
 
-        recordAudit(
+        await recordAudit(
           req.authUser!.name,
           'PRODUCTION_RECEIPT',
           'Manufacturing',
@@ -480,18 +478,17 @@ export function createOpsRouter() {
         );
         return { receipt_number: rcpNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
   // --- INVENTORY & STOCK LEDGER ---
-  router.get('/inventory/stock', authMiddleware, (req, res) => {
+  router.get('/inventory/stock', authMiddleware, wrap(async (req, res) => {
     const warehouseId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
     const productType = String(req.query.product_type || '');
-    const rows = db
-      .prepare(
+    const rows = await db.prepare(
         `SELECT sb.product_id, pr.product_code, pr.product_name, pr.product_type, pc.name as category_name,
                 u.name as unit_name, sb.warehouse_id, w.name as warehouse_name, sb.quantity, sb.reserved_quantity,
                 pr.reorder_level, pr.purchase_price
@@ -524,9 +521,9 @@ export function createOpsRouter() {
         };
       });
     res.json(filtered);
-  });
+  }));
 
-  router.get('/inventory/ledger', authMiddleware, (req, res) => {
+  router.get('/inventory/ledger', authMiddleware, wrap(async (req, res) => {
     const productId = req.query.product_id ? Number(req.query.product_id) : null;
     const warehouseId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
     let sql = `
@@ -547,10 +544,10 @@ export function createOpsRouter() {
       params.push(warehouseId);
     }
     sql += ' ORDER BY sm.movement_date DESC, sm.id DESC LIMIT 200';
-    res.json(db.prepare(sql).all(...params));
-  });
+    res.json(await db.prepare(sql).all(...params));
+  }));
 
-  router.post('/inventory/adjustments', authMiddleware, requirePerm('inventory.write'), (req: AuthedRequest, res) => {
+  router.post('/inventory/adjustments', authMiddleware, requirePerm('inventory.write'), wrap(async (req: AuthedRequest, res) => {
     const { product_id, warehouse_id, adjustment_type, quantity, reason, adjustment_date } = req.body as {
       product_id: number;
       warehouse_id: number;
@@ -564,10 +561,9 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const adjNo = nextDocNumber('STOCK_ADJUSTMENT');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const adjNo = await nextDocNumber('STOCK_ADJUSTMENT');
+        const r = await db.prepare(
             `INSERT INTO stock_adjustments (adjustment_number, product_id, warehouse_id, adjustment_type, quantity, reason, adjustment_date, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -582,7 +578,7 @@ export function createOpsRouter() {
             req.authUser!.name,
             new Date().toISOString()
           );
-        postStockMovement({
+        await postStockMovement({
           product_id,
           warehouse_id,
           transaction_type: 'Stock Adjustment',
@@ -594,16 +590,16 @@ export function createOpsRouter() {
           remarks: `${adjustment_type}: ${reason.trim()}`,
           created_by: req.authUser!.name,
         });
-        recordAudit(req.authUser!.name, 'ADJUSTMENT', 'Inventory', adjNo, `${adjustment_type} qty ${quantity}: ${reason.trim()}`);
+        await recordAudit(req.authUser!.name, 'ADJUSTMENT', 'Inventory', adjNo, `${adjustment_type} qty ${quantity}: ${reason.trim()}`);
         return { adjustment_number: adjNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.post('/inventory/transfers', authMiddleware, requirePerm('inventory.write'), (req: AuthedRequest, res) => {
+  router.post('/inventory/transfers', authMiddleware, requirePerm('inventory.write'), wrap(async (req: AuthedRequest, res) => {
     const { product_id, from_warehouse_id, to_warehouse_id, quantity, transfer_date, remarks } = req.body as {
       product_id: number;
       from_warehouse_id: number;
@@ -617,10 +613,9 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const trfNo = nextDocNumber('STOCK_TRANSFER');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const trfNo = await nextDocNumber('STOCK_TRANSFER');
+        const r = await db.prepare(
             `INSERT INTO stock_transfers (transfer_number, product_id, from_warehouse_id, to_warehouse_id, quantity, transfer_date, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -636,7 +631,7 @@ export function createOpsRouter() {
             new Date().toISOString()
           );
         const trfId = Number(r.lastInsertRowid);
-        postStockMovement({
+        await postStockMovement({
           product_id,
           warehouse_id: from_warehouse_id,
           transaction_type: 'Stock Transfer Out',
@@ -648,7 +643,7 @@ export function createOpsRouter() {
           remarks: remarks || 'Warehouse transfer out',
           created_by: req.authUser!.name,
         });
-        postStockMovement({
+        await postStockMovement({
           product_id,
           warehouse_id: to_warehouse_id,
           transaction_type: 'Stock Transfer In',
@@ -660,19 +655,18 @@ export function createOpsRouter() {
           remarks: remarks || 'Warehouse transfer in',
           created_by: req.authUser!.name,
         });
-        recordAudit(req.authUser!.name, 'TRANSFER', 'Inventory', trfNo, `Transferred qty ${quantity} between warehouses`);
+        await recordAudit(req.authUser!.name, 'TRANSFER', 'Inventory', trfNo, `Transferred qty ${quantity} between warehouses`);
         return { transfer_number: trfNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
   // --- COLLECTIONS & SUPPLIER PAYMENTS ---
-  router.get('/customer-receipts', authMiddleware, (_req, res) => {
-    const receipts = db
-      .prepare(
+  router.get('/customer-receipts', authMiddleware, wrap(async (_req, res) => {
+    const receipts = await db.prepare(
         `SELECT cr.*, p.name as party_name
          FROM customer_receipts cr
          JOIN parties p ON p.id = cr.party_id
@@ -686,8 +680,8 @@ export function createOpsRouter() {
        WHERE ra.receipt_id = ?`
     );
     res.json(
-      receipts.map((r) => {
-        const allocations = allocStmt.all(r.id) as Array<{ allocated_amount: number }>;
+      await Promise.all(receipts.map(async (r) => {
+        const allocations = await allocStmt.all(r.id) as Array<{ allocated_amount: number }>;
         const allocSum = fromPaise(allocations.reduce((s, a) => s + toPaise(a.allocated_amount), 0));
         return {
           ...r,
@@ -695,11 +689,11 @@ export function createOpsRouter() {
           unallocated_amount: fromPaise(toPaise(Number(r.amount)) - toPaise(allocSum)),
           allocations,
         };
-      })
+      }))
     );
-  });
+  }));
 
-  router.post('/customer-receipts', authMiddleware, requirePerm('collections.write'), (req: AuthedRequest, res) => {
+  router.post('/customer-receipts', authMiddleware, requirePerm('collections.write'), wrap(async (req: AuthedRequest, res) => {
     const { party_id, receipt_date, amount, payment_mode, reference_number, cheque_details, remarks, allocations } =
       req.body as {
         party_id: number;
@@ -716,15 +710,16 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
+      const tx = db.transaction(async () => {
         const allocChecks: Array<{ target_id: number; allocated_amount: number; target_balance_due: number }> = [];
         for (const a of allocations || []) {
           if (Number(a.allocated_amount) <= 0) continue;
-          const inv = db
-            .prepare(
+          const inv = await db.prepare(
               `SELECT si.id, si.grand_total,
-                      COALESCE((SELECT SUM(allocated_amount) FROM receipt_allocations WHERE invoice_id = si.id), 0) as paid
-               FROM sales_invoices si WHERE si.id = ? AND si.party_id = ? AND si.status = 'Posted'`
+                      COALESCE(ra.paid, 0) as paid
+               FROM sales_invoices si
+               LEFT JOIN (SELECT invoice_id, SUM(allocated_amount) as paid FROM receipt_allocations GROUP BY invoice_id) ra ON ra.invoice_id = si.id
+               WHERE si.id = ? AND si.party_id = ? AND si.status = 'Posted'`
             )
             .get(a.invoice_id, party_id) as { id: number; grand_total: number; paid: number } | undefined;
           if (!inv) throw new Error('Referenced invoice not found for this customer');
@@ -735,9 +730,8 @@ export function createOpsRouter() {
         const val = validateAllocations(Number(amount), allocChecks);
         if (!val.valid) throw new Error(val.error);
 
-        const rctNo = nextDocNumber('CUSTOMER_RECEIPT');
-        const r = db
-          .prepare(
+        const rctNo = await nextDocNumber('CUSTOMER_RECEIPT');
+        const r = await db.prepare(
             `INSERT INTO customer_receipts (receipt_number, party_id, receipt_date, amount, payment_mode, reference_number, cheque_details, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -756,20 +750,20 @@ export function createOpsRouter() {
         const receiptId = Number(r.lastInsertRowid);
 
         for (const a of allocChecks) {
-          db.prepare('INSERT INTO receipt_allocations (receipt_id, invoice_id, allocated_amount) VALUES (?, ?, ?)').run(
+          await db.prepare('INSERT INTO receipt_allocations (receipt_id, invoice_id, allocated_amount) VALUES (?, ?, ?)').run(
             receiptId,
             a.target_id,
             a.allocated_amount
           );
-          refreshInvoicePaymentStatus(a.target_id);
+          await refreshInvoicePaymentStatus(a.target_id);
         }
 
-        const pm = db.prepare('SELECT account_code FROM payment_modes WHERE name = ?').get(payment_mode) as
+        const pm = await db.prepare('SELECT account_code FROM payment_modes WHERE name = ?').get(payment_mode) as
           | { account_code: string }
           | undefined;
-        const cashOrBankAcc = getAccountIdByCode(pm?.account_code || (payment_mode === 'Cash' ? '1010' : '1020'));
-        const arAcc = getAccountIdByCode('1100');
-        postBalancedJournal({
+        const cashOrBankAcc = await getAccountIdByCode(pm?.account_code || (payment_mode === 'Cash' ? '1010' : '1020'));
+        const arAcc = await getAccountIdByCode('1100');
+        await postBalancedJournal({
           voucher_type: 'Receipt',
           entry_date: receipt_date || '2026-11-29',
           reference_number: rctNo,
@@ -781,18 +775,46 @@ export function createOpsRouter() {
           ],
         });
 
-        recordAudit(req.authUser!.name, 'RECEIPT', 'Collections', rctNo, `Recorded customer receipt ₹${amount}`);
+        await recordAudit(req.authUser!.name, 'RECEIPT', 'Collections', rctNo, `Recorded customer receipt ₹${amount}`);
         return { id: receiptId, receipt_number: rctNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/supplier-payments', authMiddleware, (_req, res) => {
-    const payments = db
-      .prepare(
+  router.put('/customer-receipts/:id', authMiddleware, requirePerm('collections.write'), wrap(async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const { receipt_date, payment_mode, reference_number, cheque_details, remarks } = req.body as {
+      receipt_date?: string;
+      payment_mode?: string;
+      reference_number?: string;
+      cheque_details?: string;
+      remarks?: string;
+    };
+    const existing = await db.prepare('SELECT id, receipt_number FROM customer_receipts WHERE id = ?').get(id) as
+      | { id: number; receipt_number: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Receipt not found' });
+      return;
+    }
+    await db.prepare(
+      `UPDATE customer_receipts
+       SET receipt_date = COALESCE(?, receipt_date),
+           payment_mode = COALESCE(?, payment_mode),
+           reference_number = COALESCE(?, reference_number),
+           cheque_details = COALESCE(?, cheque_details),
+           remarks = COALESCE(?, remarks)
+       WHERE id = ?`
+    ).run(receipt_date ?? null, payment_mode ?? null, reference_number ?? null, cheque_details ?? null, remarks ?? null, id);
+    await recordAudit(req.authUser!.name, 'UPDATE', 'Collections', existing.receipt_number, `Updated customer receipt details`);
+    res.json({ ok: true });
+  }));
+
+  router.get('/supplier-payments', authMiddleware, wrap(async (_req, res) => {
+    const payments = await db.prepare(
         `SELECT sp.*, p.name as party_name
          FROM supplier_payments sp
          JOIN parties p ON p.id = sp.party_id
@@ -806,8 +828,8 @@ export function createOpsRouter() {
        WHERE pa.payment_id = ?`
     );
     res.json(
-      payments.map((p) => {
-        const allocations = allocStmt.all(p.id) as Array<{ allocated_amount: number }>;
+      await Promise.all(payments.map(async (p) => {
+        const allocations = await allocStmt.all(p.id) as Array<{ allocated_amount: number }>;
         const allocSum = fromPaise(allocations.reduce((s, a) => s + toPaise(a.allocated_amount), 0));
         return {
           ...p,
@@ -815,11 +837,11 @@ export function createOpsRouter() {
           unallocated_amount: fromPaise(toPaise(Number(p.amount)) - toPaise(allocSum)),
           allocations,
         };
-      })
+      }))
     );
-  });
+  }));
 
-  router.post('/supplier-payments', authMiddleware, requirePerm('collections.write'), (req: AuthedRequest, res) => {
+  router.post('/supplier-payments', authMiddleware, requirePerm('collections.write'), wrap(async (req: AuthedRequest, res) => {
     const { party_id, payment_date, amount, payment_mode, reference_number, remarks, allocations } = req.body as {
       party_id: number;
       payment_date: string;
@@ -834,15 +856,16 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
+      const tx = db.transaction(async () => {
         const allocChecks: Array<{ target_id: number; allocated_amount: number; target_balance_due: number }> = [];
         for (const a of allocations || []) {
           if (Number(a.allocated_amount) <= 0) continue;
-          const bill = db
-            .prepare(
+          const bill = await db.prepare(
               `SELECT pb.id, pb.grand_total,
-                      COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE purchase_bill_id = pb.id), 0) as paid
-               FROM purchase_bills pb WHERE pb.id = ? AND pb.party_id = ? AND pb.status = 'Posted'`
+                      COALESCE(pa.paid, 0) as paid
+               FROM purchase_bills pb
+               LEFT JOIN (SELECT purchase_bill_id, SUM(allocated_amount) as paid FROM payment_allocations GROUP BY purchase_bill_id) pa ON pa.purchase_bill_id = pb.id
+               WHERE pb.id = ? AND pb.party_id = ? AND pb.status = 'Posted'`
             )
             .get(a.purchase_bill_id, party_id) as { id: number; grand_total: number; paid: number } | undefined;
           if (!bill) throw new Error('Referenced purchase bill not found for this supplier');
@@ -853,9 +876,8 @@ export function createOpsRouter() {
         const val = validateAllocations(Number(amount), allocChecks);
         if (!val.valid) throw new Error(val.error);
 
-        const payNo = nextDocNumber('SUPPLIER_PAYMENT');
-        const r = db
-          .prepare(
+        const payNo = await nextDocNumber('SUPPLIER_PAYMENT');
+        const r = await db.prepare(
             `INSERT INTO supplier_payments (payment_number, party_id, payment_date, amount, payment_mode, reference_number, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -873,20 +895,20 @@ export function createOpsRouter() {
         const paymentId = Number(r.lastInsertRowid);
 
         for (const a of allocChecks) {
-          db.prepare('INSERT INTO payment_allocations (payment_id, purchase_bill_id, allocated_amount) VALUES (?, ?, ?)').run(
+          await db.prepare('INSERT INTO payment_allocations (payment_id, purchase_bill_id, allocated_amount) VALUES (?, ?, ?)').run(
             paymentId,
             a.target_id,
             a.allocated_amount
           );
-          refreshBillPaymentStatus(a.target_id);
+          await refreshBillPaymentStatus(a.target_id);
         }
 
-        const pm = db.prepare('SELECT account_code FROM payment_modes WHERE name = ?').get(payment_mode) as
+        const pm = await db.prepare('SELECT account_code FROM payment_modes WHERE name = ?').get(payment_mode) as
           | { account_code: string }
           | undefined;
-        const cashOrBankAcc = getAccountIdByCode(pm?.account_code || (payment_mode === 'Cash' ? '1010' : '1020'));
-        const apAcc = getAccountIdByCode('2000');
-        postBalancedJournal({
+        const cashOrBankAcc = await getAccountIdByCode(pm?.account_code || (payment_mode === 'Cash' ? '1010' : '1020'));
+        const apAcc = await getAccountIdByCode('2000');
+        await postBalancedJournal({
           voucher_type: 'Payment',
           entry_date: payment_date || '2026-11-29',
           reference_number: payNo,
@@ -898,19 +920,45 @@ export function createOpsRouter() {
           ],
         });
 
-        recordAudit(req.authUser!.name, 'PAYMENT', 'Collections', payNo, `Recorded supplier payment ₹${amount}`);
+        await recordAudit(req.authUser!.name, 'PAYMENT', 'Collections', payNo, `Recorded supplier payment ₹${amount}`);
         return { id: paymentId, payment_number: payNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
+
+  router.put('/supplier-payments/:id', authMiddleware, requirePerm('collections.write'), wrap(async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const { payment_date, payment_mode, reference_number, remarks } = req.body as {
+      payment_date?: string;
+      payment_mode?: string;
+      reference_number?: string;
+      remarks?: string;
+    };
+    const existing = await db.prepare('SELECT id, payment_number FROM supplier_payments WHERE id = ?').get(id) as
+      | { id: number; payment_number: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Supplier payment not found' });
+      return;
+    }
+    await db.prepare(
+      `UPDATE supplier_payments
+       SET payment_date = COALESCE(?, payment_date),
+           payment_mode = COALESCE(?, payment_mode),
+           reference_number = COALESCE(?, reference_number),
+           remarks = COALESCE(?, remarks)
+       WHERE id = ?`
+    ).run(payment_date ?? null, payment_mode ?? null, reference_number ?? null, remarks ?? null, id);
+    await recordAudit(req.authUser!.name, 'UPDATE', 'Collections', existing.payment_number, `Updated supplier payment details`);
+    res.json({ ok: true });
+  }));
 
   // --- FOLLOW-UPS & COMPLAINTS ---
-  router.get('/followups', authMiddleware, (_req, res) => {
-    const rows = db
-      .prepare(
+  router.get('/followups', authMiddleware, wrap(async (_req, res) => {
+    const rows = await db.prepare(
         `SELECT f.*, p.name as party_name, p.mobile as party_mobile, p.email as party_email, p.address as party_address
          FROM followups f
          JOIN parties p ON p.id = f.party_id
@@ -919,19 +967,19 @@ export function createOpsRouter() {
       .all() as Array<Record<string, unknown>>;
     const actStmt = db.prepare('SELECT * FROM followup_activities WHERE followup_id = ? ORDER BY id DESC');
     res.json(
-      rows.map((r) => {
-        const activities = actStmt.all(r.id) as Array<{ discussion: string; outcome: string }>;
+      await Promise.all(rows.map(async (r) => {
+        const activities = (await actStmt.all(r.id)) as Array<{ discussion: string; outcome: string }>;
         return {
           ...r,
           latest_discussion: activities[0]?.discussion || '',
           latest_outcome: activities[0]?.outcome || '',
           activities,
         };
-      })
+      }))
     );
-  });
+  }));
 
-  router.post('/followups', authMiddleware, requirePerm('followups.write'), (req: AuthedRequest, res) => {
+  router.post('/followups', authMiddleware, requirePerm('followups.write'), wrap(async (req: AuthedRequest, res) => {
     const {
       party_id,
       followup_category,
@@ -949,9 +997,8 @@ export function createOpsRouter() {
       res.status(400).json({ error: 'Party, category, communication type, and scheduled date are required' });
       return;
     }
-    const tx = db.transaction(() => {
-      const r = db
-        .prepare(
+    const tx = db.transaction(async () => {
+      const r = await db.prepare(
           `INSERT INTO followups (party_id, followup_category, communication_type, reference_type, reference_id, assigned_staff, scheduled_date, next_followup_date, priority, status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)`
         )
@@ -969,7 +1016,7 @@ export function createOpsRouter() {
         );
       const fid = Number(r.lastInsertRowid);
       if (discussion) {
-        db.prepare(
+        await db.prepare(
           `INSERT INTO followup_activities (followup_id, activity_date, discussion, outcome, next_followup_date, created_by)
            VALUES (?, ?, ?, ?, ?, ?)`
         ).run(
@@ -981,13 +1028,13 @@ export function createOpsRouter() {
           req.authUser!.name
         );
       }
-      recordAudit(req.authUser!.name, 'CREATE', 'Follow-ups', `FU#${fid}`, `Created ${followup_category}`);
+      await recordAudit(req.authUser!.name, 'CREATE', 'Follow-ups', `FU#${fid}`, `Created ${followup_category}`);
       return fid;
     });
-    res.status(201).json({ id: tx() });
-  });
+    res.status(201).json({ id: await tx() });
+  }));
 
-  router.post('/followups/:id/activity', authMiddleware, requirePerm('followups.write'), (req: AuthedRequest, res) => {
+  router.post('/followups/:id/activity', authMiddleware, requirePerm('followups.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const { discussion, outcome, next_followup_date, status } = req.body as {
       discussion: string;
@@ -999,25 +1046,24 @@ export function createOpsRouter() {
       res.status(400).json({ error: 'Discussion details are required' });
       return;
     }
-    const tx = db.transaction(() => {
-      db.prepare(
+    const tx = db.transaction(async () => {
+      await db.prepare(
         `INSERT INTO followup_activities (followup_id, activity_date, discussion, outcome, next_followup_date, created_by)
          VALUES (?, '2026-11-29', ?, ?, ?, ?)`
       ).run(id, discussion.trim(), outcome || '', next_followup_date || null, req.authUser!.name);
-      db.prepare(
+      await db.prepare(
         `UPDATE followups SET
           next_followup_date = COALESCE(?, next_followup_date),
           status = COALESCE(?, status)
          WHERE id = ?`
       ).run(next_followup_date || null, status || null, id);
     });
-    tx();
+    await tx();
     res.status(201).json({ ok: true });
-  });
+  }));
 
-  router.get('/complaints', authMiddleware, (_req, res) => {
-    const rows = db
-      .prepare(
+  router.get('/complaints', authMiddleware, wrap(async (_req, res) => {
+    const rows = await db.prepare(
         `SELECT c.*, p.name as party_name, p.mobile as party_mobile
          FROM complaints c
          JOIN parties p ON p.id = c.party_id
@@ -1025,17 +1071,16 @@ export function createOpsRouter() {
       )
       .all();
     res.json(rows);
-  });
+  }));
 
-  router.post('/complaints', authMiddleware, requirePerm('followups.write'), (req: AuthedRequest, res) => {
+  router.post('/complaints', authMiddleware, requirePerm('followups.write'), wrap(async (req: AuthedRequest, res) => {
     const { party_id, subject, description, priority, assigned_staff } = req.body as Record<string, string | number>;
     if (!party_id || !subject) {
       res.status(400).json({ error: 'Party and complaint subject are required' });
       return;
     }
-    const cmpNo = nextDocNumber('COMPLAINT');
-    const r = db
-      .prepare(
+    const cmpNo = await nextDocNumber('COMPLAINT');
+    const r = await db.prepare(
         `INSERT INTO complaints (complaint_number, party_id, subject, description, priority, status, assigned_staff, resolution, created_at, resolved_at)
          VALUES (?, ?, ?, ?, ?, 'Open', ?, '', ?, NULL)`
       )
@@ -1048,31 +1093,33 @@ export function createOpsRouter() {
         String(assigned_staff || req.authUser!.name),
         new Date().toISOString()
       );
-    recordAudit(req.authUser!.name, 'CREATE', 'Complaints', cmpNo, `Logged complaint: ${subject}`);
+    await recordAudit(req.authUser!.name, 'CREATE', 'Complaints', cmpNo, `Logged complaint: ${subject}`);
     res.status(201).json({ id: Number(r.lastInsertRowid), complaint_number: cmpNo });
-  });
+  }));
 
-  router.patch('/complaints/:id', authMiddleware, requirePerm('followups.write'), (req: AuthedRequest, res) => {
+  router.patch('/complaints/:id', authMiddleware, requirePerm('followups.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const { status, resolution } = req.body as { status: string; resolution?: string };
     const resolvedAt = status === 'Resolved' || status === 'Closed' ? new Date().toISOString() : null;
-    db.prepare(
+    await db.prepare(
       `UPDATE complaints SET status = ?, resolution = COALESCE(?, resolution), resolved_at = COALESCE(?, resolved_at) WHERE id = ?`
     ).run(status, resolution ?? null, resolvedAt, id);
     res.json({ ok: true });
-  });
+  }));
 
   // --- INTEGRATED ACCOUNTING ---
-  router.get('/accounts/chart', authMiddleware, (_req, res) => {
-    const accounts = db
-      .prepare(
+  router.get('/accounts/chart', authMiddleware, wrap(async (_req, res) => {
+    const accounts = await db.prepare(
         `SELECT coa.*,
-                COALESCE(SUM(jel.debit), 0) as total_debit,
-                COALESCE(SUM(jel.credit), 0) as total_credit
+                COALESCE(jagg.total_debit, 0) as total_debit,
+                COALESCE(jagg.total_credit, 0) as total_credit
          FROM chart_of_accounts coa
-         LEFT JOIN journal_entry_lines jel ON jel.account_id = coa.id
-         LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.status = 'Posted'
-         GROUP BY coa.id
+         LEFT JOIN (
+           SELECT jel.account_id, SUM(jel.debit) as total_debit, SUM(jel.credit) as total_credit
+           FROM journal_entry_lines jel
+           JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.status = 'Posted'
+           GROUP BY jel.account_id
+         ) jagg ON jagg.account_id = coa.id
          ORDER BY coa.code ASC`
       )
       .all() as Array<{
@@ -1094,10 +1141,10 @@ export function createOpsRouter() {
         return { ...a, balance: bal };
       })
     );
-  });
+  }));
 
-  router.get('/accounts/journals', authMiddleware, (_req, res) => {
-    const entries = db.prepare('SELECT * FROM journal_entries ORDER BY entry_date DESC, id DESC LIMIT 100').all() as Array<
+  router.get('/accounts/journals', authMiddleware, wrap(async (_req, res) => {
+    const entries = (await db.prepare('SELECT * FROM journal_entries ORDER BY entry_date DESC, id DESC LIMIT 100').all()) as Array<
       Record<string, unknown>
     >;
     const lineStmt = db.prepare(
@@ -1107,10 +1154,10 @@ export function createOpsRouter() {
        LEFT JOIN parties p ON p.id = jel.party_id
        WHERE jel.journal_entry_id = ?`
     );
-    res.json(entries.map((e) => ({ ...e, lines: lineStmt.all(e.id) })));
-  });
+    res.json(await Promise.all(entries.map(async (e) => ({ ...e, lines: await lineStmt.all(e.id) }))));
+  }));
 
-  router.post('/accounts/journals', authMiddleware, requirePerm('accounts.write'), (req: AuthedRequest, res) => {
+  router.post('/accounts/journals', authMiddleware, requirePerm('accounts.write'), wrap(async (req: AuthedRequest, res) => {
     const { voucher_type, entry_date, reference_number, narration, lines } = req.body as {
       voucher_type: string;
       entry_date: string;
@@ -1123,8 +1170,8 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const posted = postBalancedJournal({
+      const tx = db.transaction(async () => {
+        const posted = await postBalancedJournal({
           voucher_type: voucher_type || 'Journal',
           entry_date: entry_date || '2026-11-29',
           reference_number: reference_number || '',
@@ -1132,24 +1179,23 @@ export function createOpsRouter() {
           created_by: req.authUser!.name,
           lines,
         });
-        recordAudit(req.authUser!.name, 'POST', 'Accounts', posted.voucher_number, `${voucher_type}: ${narration.trim()}`);
+        await recordAudit(req.authUser!.name, 'POST', 'Accounts', posted.voucher_number, `${voucher_type}: ${narration.trim()}`);
         return posted;
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/accounts/party-ledger/:partyId', authMiddleware, (req, res) => {
+  router.get('/accounts/party-ledger/:partyId', authMiddleware, wrap(async (req, res) => {
     const partyId = Number(req.params.partyId);
-    const party = db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId) as Record<string, unknown> | undefined;
+    const party = await db.prepare('SELECT * FROM parties WHERE id = ?').get(partyId) as Record<string, unknown> | undefined;
     if (!party) {
       res.status(404).json({ error: 'Party not found' });
       return;
     }
-    const rows = db
-      .prepare(
+    const rows = await db.prepare(
         `SELECT je.entry_date, je.voucher_number, je.voucher_type, je.reference_number,
                 jel.description, coa.name as account_name, jel.debit, jel.credit
          FROM journal_entry_lines jel
@@ -1179,7 +1225,7 @@ export function createOpsRouter() {
       };
     });
 
-    const balances = computePartyBalances(partyId);
+    const balances = await computePartyBalances(partyId);
     res.json({
       party,
       balances,
@@ -1187,20 +1233,23 @@ export function createOpsRouter() {
       closing_side: runningPaise >= 0 ? 'Dr' : 'Cr',
       entries: ledger,
     });
-  });
+  }));
 
-  router.get('/accounts/cash-bank', authMiddleware, (_req, res) => {
-    const rows = db
-      .prepare(
+  router.get('/accounts/cash-bank', authMiddleware, wrap(async (req, res) => {
+    const from = req.query.from ? String(req.query.from) : null;
+    const to = req.query.to ? String(req.query.to) : null;
+    const dateFilter = from && to ? ' AND je.entry_date BETWEEN ? AND ?' : '';
+    const params = from && to ? [from, to] : [];
+    const rows = await db.prepare(
         `SELECT je.entry_date, je.voucher_number, je.voucher_type, je.reference_number, je.narration,
                 coa.code as account_code, coa.name as account_name, jel.debit, jel.credit, jel.description
          FROM journal_entry_lines jel
          JOIN journal_entries je ON je.id = jel.journal_entry_id
          JOIN chart_of_accounts coa ON coa.id = jel.account_id
-         WHERE coa.code IN ('1010', '1020') AND je.status = 'Posted'
+         WHERE coa.code IN ('1010', '1020') AND je.status = 'Posted'${dateFilter}
          ORDER BY je.entry_date ASC, je.id ASC`
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
 
     const buildBook = (code: string) => {
       let balPaise = 0;
@@ -1220,11 +1269,94 @@ export function createOpsRouter() {
       cashBook,
       bankBook,
     });
-  });
+  }));
 
-  router.get('/accounts/statements', authMiddleware, (_req, res) => {
-    const accounts = db
-      .prepare(
+  // Bulk CSV/Master Data Import (Parties / Products)
+  router.post('/import/masters', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
+    const { entity, rows } = req.body as {
+      entity: 'parties' | 'products';
+      rows: Array<Record<string, unknown>>;
+    };
+    if (!entity || !Array.isArray(rows) || rows.length === 0) {
+      res.status(400).json({ error: 'Import entity and non-empty rows array are required' });
+      return;
+    }
+    try {
+      const tx = db.transaction(async () => {
+        let imported = 0;
+        if (entity === 'parties') {
+          const ins = db.prepare(
+            `INSERT INTO parties (
+              party_code, name, party_type, contact_person, mobile, email, address, shipping_address,
+              city, state, pincode, gstin, opening_balance, balance_type, credit_limit, credit_days, region_code, is_active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT DO NOTHING`
+          );
+          const now = new Date().toISOString();
+          for (const r of rows) {
+            const name = String(r.name || r.party_name || '').trim();
+            if (!name) continue;
+            const code = String(r.party_code || `IMP-${Date.now().toString().slice(-4)}-${imported + 1}`);
+            await ins.run(
+              code,
+              name,
+              String(r.party_type || 'Customer'),
+              String(r.contact_person || ''),
+              String(r.mobile || ''),
+              String(r.email || ''),
+              String(r.address || r.place || ''),
+              String(r.shipping_address || r.address || ''),
+              String(r.city || r.place || ''),
+              String(r.state || 'Tamil Nadu'),
+              String(r.pincode || ''),
+              String(r.gstin || ''),
+              Number(r.opening_balance || 0),
+              String(r.balance_type || 'Receivable'),
+              Number(r.credit_limit || 0),
+              Number(r.credit_days || 30),
+              String(r.region_code || r.region || ''),
+              now,
+              now
+            );
+            imported += 1;
+          }
+        } else if (entity === 'products') {
+          const ins = db.prepare(
+            `INSERT INTO products (
+              product_code, product_name, category_id, product_type, unit_id, hsn_code,
+              purchase_price, selling_price, gst_rate, reorder_level, is_active, created_at, updated_at
+            ) VALUES (?, ?, 1, ?, 1, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT DO NOTHING`
+          );
+          const now = new Date().toISOString();
+          for (const r of rows) {
+            const pname = String(r.product_name || r.commodity || '').trim();
+            if (!pname) continue;
+            const pcode = String(r.product_code || `SKU-${Date.now().toString().slice(-4)}-${imported + 1}`);
+            await ins.run(
+              pcode,
+              pname,
+              String(r.product_type || 'Finished Good'),
+              String(r.hsn_code || '13019013'),
+              Number(r.purchase_price || r.rate || 0),
+              Number(r.selling_price || r.rate || 0),
+              Number(r.gst_rate ?? 5),
+              Number(r.reorder_level || 10),
+              now,
+              now
+            );
+            imported += 1;
+          }
+        }
+        await recordAudit(req.authUser!.name, 'IMPORT', 'Masters', entity, `Bulk imported ${imported} ${entity} rows`);
+        return { imported };
+      });
+      res.status(201).json(await tx());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  }));
+
+  router.get('/accounts/statements', authMiddleware, wrap(async (_req, res) => {
+    const accounts = await db.prepare(
         `SELECT coa.id, coa.code, coa.name, coa.account_type, coa.sub_type,
                 COALESCE(SUM(jel.debit), 0) as debit,
                 COALESCE(SUM(jel.credit), 0) as credit
@@ -1308,40 +1440,36 @@ export function createOpsRouter() {
         isBalanced: toPaise(totalAssets) === toPaise(totalLiabilities) + toPaise(totalEquity),
       },
     });
-  });
+  }));
 
   // --- REPORTS & STATEMENTS (BOOK DEBIT STATEMENT + RECONCILED STOCK STATEMENT) ---
-  router.get('/reports/book-debit-statement', authMiddleware, (req, res) => {
+  router.get('/reports/book-debit-statement', authMiddleware, wrap(async (req, res) => {
     const from = String(req.query.from || '2026-04-01');
     const to = String(req.query.to || '2026-11-30');
     const partyIdFilter = req.query.party_id ? Number(req.query.party_id) : null;
 
-    const customers = db
-      .prepare(`SELECT * FROM parties WHERE party_type IN ('Customer', 'Both') ORDER BY name ASC`)
+    const customers = await db.prepare(`SELECT * FROM parties WHERE party_type IN ('Customer', 'Both') ORDER BY name ASC`)
       .all() as Array<Record<string, unknown>>;
 
-    const rows = customers
+    const rows = await Promise.all(customers
       .filter((c) => !partyIdFilter || Number(c.id) === partyIdFilter)
-      .map((c) => {
+      .map(async (c) => {
         const pid = Number(c.id);
         const openingDebit = c.balance_type === 'Receivable' ? Number(c.opening_balance) : 0;
-        const invoices = db
-          .prepare(
+        const invoices = await db.prepare(
             `SELECT invoice_number, invoice_date, grand_total
              FROM sales_invoices WHERE party_id = ? AND status = 'Posted' AND invoice_date BETWEEN ? AND ?
              ORDER BY invoice_date ASC`
           )
           .all(pid, from, to) as Array<{ invoice_number: string; invoice_date: string; grand_total: number }>;
-        const collections = db
-          .prepare(
+        const collections = await db.prepare(
             `SELECT receipt_number, receipt_date, amount, payment_mode
              FROM customer_receipts WHERE party_id = ? AND receipt_date BETWEEN ? AND ?
              ORDER BY receipt_date ASC`
           )
           .all(pid, from, to) as Array<{ receipt_number: string; receipt_date: string; amount: number; payment_mode: string }>;
         const debitAdj = (
-          db
-            .prepare(
+          await db.prepare(
               `SELECT COALESCE(SUM(jel.debit), 0) as total
                FROM journal_entry_lines jel
                JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -1352,8 +1480,7 @@ export function createOpsRouter() {
             .get(pid, from, to) as { total: number }
         ).total;
         const creditAdj = (
-          db
-            .prepare(
+          await db.prepare(
               `SELECT COALESCE(SUM(jel.credit), 0) as total
                FROM journal_entry_lines jel
                JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -1387,14 +1514,13 @@ export function createOpsRouter() {
             ...collections.map((r) => ({ date: r.receipt_date, ref: r.receipt_number, type: `Collection (${r.payment_mode})`, debit: 0, credit: r.amount })),
           ].sort((a, b) => a.date.localeCompare(b.date)),
         };
-      });
+      }));
 
     res.json({ from, to, rows });
-  });
+  }));
 
-  router.get('/reports/stock-statement', authMiddleware, (_req, res) => {
-    const products = db
-      .prepare(
+  router.get('/reports/stock-statement', authMiddleware, wrap(async (_req, res) => {
+    const products = await db.prepare(
         `SELECT pr.id, pr.product_code, pr.product_name, pr.product_type, pc.name as category_name,
                 u.name as unit_name, pr.purchase_price, pr.selling_price, pr.reorder_level
          FROM products pr
@@ -1404,13 +1530,11 @@ export function createOpsRouter() {
       )
       .all() as Array<Record<string, unknown>>;
 
-    const rows = products.map((p) => {
+    const rows = await Promise.all(products.map(async (p) => {
       const pid = Number(p.id);
-      const movements = db
-        .prepare('SELECT transaction_type, quantity_in, quantity_out FROM stock_movements WHERE product_id = ?')
+      const movements = await db.prepare('SELECT transaction_type, quantity_in, quantity_out FROM stock_movements WHERE product_id = ?')
         .all(pid) as Array<{ transaction_type: string; quantity_in: number; quantity_out: number }>;
-      const balRow = db
-        .prepare('SELECT COALESCE(SUM(quantity), 0) as qty FROM stock_balances WHERE product_id = ?')
+      const balRow = await db.prepare('SELECT COALESCE(SUM(quantity), 0) as qty FROM stock_balances WHERE product_id = ?')
         .get(pid) as { qty: number };
 
       const opening = roundQty(
@@ -1428,57 +1552,135 @@ export function createOpsRouter() {
         ...p,
         opening_qty: opening,
         inward_qty: receipts,
+        sub_total_qty: roundQty(opening + receipts),
         outward_qty: issues,
         closing_qty: rec.currentBalance,
         ledger_qty: rec.ledgerBalance,
         reconciled: rec.reconciled,
         valuation: fromPaise(Math.round(rec.currentBalance * toPaise(Number(p.purchase_price)))),
       };
-    });
+    }));
 
     res.json({
       allReconciled: rows.every((r) => r.reconciled),
       totalValuation: fromPaise(rows.reduce((s, r) => s + toPaise(r.valuation), 0)),
       rows,
     });
-  });
+  }));
+
+  // Bill-wise Book Debt Register (matching SM Traders Excel Book Debt Statement)
+  router.get('/reports/book-debt-register', authMiddleware, wrap(async (req, res) => {
+    const asOf = String(req.query.as_of || '2026-11-30');
+    const regionFilter = String(req.query.region || '').trim().toLowerCase();
+    const npaOnly = req.query.npa_only === '1' || req.query.npa_only === 'true';
+
+    const invoices = (await db.prepare(
+        `SELECT si.id, si.invoice_number, si.invoice_date, si.grand_total,
+                p.id as party_id, p.name as party_name, p.city as place,
+                CASE WHEN p.region_code <> '' THEN p.region_code ELSE p.state END as region,
+                p.is_npa, p.is_return_flag
+         FROM sales_invoices si
+         JOIN parties p ON p.id = si.party_id
+         WHERE si.status = 'Posted' AND si.invoice_date <= ?
+         ORDER BY si.invoice_date ASC, si.id ASC`
+      )
+      .all(asOf)) as Array<{
+      id: number;
+      invoice_number: string;
+      invoice_date: string;
+      grand_total: number;
+      party_id: number;
+      party_name: string;
+      place: string;
+      region: string;
+      is_npa: number;
+      is_return_flag: number;
+    }>;
+
+    const allocRows = (await db
+      .prepare(
+        `SELECT ra.invoice_id, SUM(ra.allocated_amount) as credit_amount, MAX(cr.receipt_date) as credit_date
+         FROM receipt_allocations ra
+         JOIN customer_receipts cr ON cr.id = ra.receipt_id
+         GROUP BY ra.invoice_id`
+      )
+      .all()) as Array<{ invoice_id: number; credit_amount: number; credit_date: string | null }>;
+    const allocMap = new Map(allocRows.map((a) => [Number(a.invoice_id), a]));
+
+    const asOfMs = new Date(`${asOf}T00:00:00Z`).getTime();
+    const rows = invoices
+      .map((inv) => {
+        const alloc = allocMap.get(Number(inv.id));
+        const credit_amount = Number(alloc?.credit_amount ?? 0);
+        const credit_date = alloc?.credit_date ?? null;
+        const balanceOs = Math.max(0, fromPaise(toPaise(inv.grand_total) - toPaise(credit_amount)));
+        const billMs = new Date(`${inv.invoice_date}T00:00:00Z`).getTime();
+        const ageDays = Number.isFinite(asOfMs) && Number.isFinite(billMs)
+          ? Math.max(0, Math.floor((asOfMs - billMs) / 86400000))
+          : 0;
+        const status = inv.is_npa
+          ? 'NPA'
+          : inv.is_return_flag
+          ? 'Return'
+          : balanceOs <= 0.01
+          ? 'Settled'
+          : ageDays > 90
+          ? 'Overdue'
+          : 'Open';
+        return {
+          ...inv,
+          credit_amount,
+          credit_date,
+          balance_os: balanceOs,
+          age_days: ageDays,
+          status,
+        };
+      })
+      .filter((r) => (!regionFilter || r.region.toLowerCase() === regionFilter) && (!npaOnly || r.is_npa === 1));
+
+    const totalBillAmount = fromPaise(rows.reduce((s, r) => s + toPaise(r.grand_total), 0));
+    const totalCreditAmount = fromPaise(rows.reduce((s, r) => s + toPaise(r.credit_amount), 0));
+    const totalOutstanding = fromPaise(rows.reduce((s, r) => s + toPaise(r.balance_os), 0));
+
+    res.json({ asOf, totalBillAmount, totalCreditAmount, totalOutstanding, rows });
+  }));
 
   // --- SETTINGS, SEQUENCES, AUDIT & BACKUP ---
-  router.get('/settings', authMiddleware, (_req, res) => {
-    const raw = db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
+  router.get('/settings', authMiddleware, wrap(async (_req, res) => {
+    const raw = await db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
     const settings: Record<string, string> = {};
     for (const r of raw) settings[r.key] = r.value;
-    const sequences = db.prepare('SELECT * FROM document_sequences ORDER BY id ASC').all();
-    const users = db.prepare('SELECT id, name, username, email, role, is_active, created_at FROM users ORDER BY id ASC').all();
-    const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100').all();
+    const sequences = await db.prepare('SELECT * FROM document_sequences ORDER BY id ASC').all();
+    const users = await db.prepare('SELECT id, name, username, email, role, is_active, created_at FROM users ORDER BY id ASC').all();
+    const auditLogs = await db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100').all();
     res.json({ settings, sequences, users, auditLogs });
-  });
+  }));
 
-  router.put('/settings', authMiddleware, requirePerm('settings.write'), (req: AuthedRequest, res) => {
+  router.put('/settings', authMiddleware, requirePerm('settings.write'), wrap(async (req: AuthedRequest, res) => {
     const { settings, sequences } = req.body as {
       settings?: Record<string, string>;
       sequences?: Array<{ id: number; prefix: string; next_number: number }>;
     };
-    const tx = db.transaction(() => {
+    const tx = db.transaction(async () => {
       if (settings) {
-        const up = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
+        const up = await db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value');
         for (const [k, v] of Object.entries(settings)) {
-          up.run(k, String(v));
+          await up.run(k, String(v));
         }
       }
       if (Array.isArray(sequences)) {
         const upSeq = db.prepare('UPDATE document_sequences SET prefix = ?, next_number = ? WHERE id = ?');
         for (const s of sequences) {
-          upSeq.run(String(s.prefix).trim(), Number(s.next_number), Number(s.id));
+          await upSeq.run(String(s.prefix).trim(), Number(s.next_number), Number(s.id));
         }
       }
-      recordAudit(req.authUser!.name, 'UPDATE', 'Settings', 'SYS-CFG', 'Updated company settings / document sequences');
+      await recordAudit(req.authUser!.name, 'UPDATE', 'Settings', 'SYS-CFG', 'Updated company settings / document sequences');
     });
-    tx();
+    await tx();
     res.json({ ok: true });
-  });
+  }));
 
-  router.post('/settings/users', authMiddleware, requirePerm('settings.write'), (req: AuthedRequest, res) => {
+  router.post('/settings/users', authMiddleware, requirePerm('settings.write'), wrap(async (req: AuthedRequest, res) => {
     const { name, username, email, role, password } = req.body as {
       name: string;
       username: string;
@@ -1491,56 +1693,55 @@ export function createOpsRouter() {
       return;
     }
     try {
-      const r = db
-        .prepare(
+      const r = await db.prepare(
           `INSERT INTO users (name, username, email, role, password_hash, is_active, created_at)
            VALUES (?, ?, ?, ?, ?, 1, ?)`
         )
         .run(name.trim(), username.trim().toLowerCase(), email || '', role, hashPassword(password), new Date().toISOString());
-      recordAudit(req.authUser!.name, 'CREATE', 'Users', username, `Added ${role} account for ${name}`);
+      await recordAudit(req.authUser!.name, 'CREATE', 'Users', username, `Added ${role} account for ${name}`);
       res.status(201).json({ id: Number(r.lastInsertRowid) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/backup', authMiddleware, requirePerm('settings.write'), (req: AuthedRequest, res) => {
+  router.get('/backup', authMiddleware, requirePerm('settings.write'), wrap(async (req: AuthedRequest, res) => {
     const backup = {
       exportedAt: new Date().toISOString(),
       exportedBy: req.authUser!.name,
-      company: getCompanySetting('company_name', 'SM Traders'),
+      company: await getCompanySetting('company_name', 'SM Traders'),
       counts: {
-        parties: (db.prepare('SELECT COUNT(*) as c FROM parties').get() as { c: number }).c,
-        products: (db.prepare('SELECT COUNT(*) as c FROM products').get() as { c: number }).c,
-        sales_invoices: (db.prepare('SELECT COUNT(*) as c FROM sales_invoices').get() as { c: number }).c,
-        dispatches: (db.prepare('SELECT COUNT(*) as c FROM dispatches').get() as { c: number }).c,
-        stock_movements: (db.prepare('SELECT COUNT(*) as c FROM stock_movements').get() as { c: number }).c,
-        journal_entries: (db.prepare('SELECT COUNT(*) as c FROM journal_entries').get() as { c: number }).c,
+        parties: (await db.prepare('SELECT COUNT(*) as c FROM parties').get() as { c: number }).c,
+        products: (await db.prepare('SELECT COUNT(*) as c FROM products').get() as { c: number }).c,
+        sales_invoices: (await db.prepare('SELECT COUNT(*) as c FROM sales_invoices').get() as { c: number }).c,
+        dispatches: (await db.prepare('SELECT COUNT(*) as c FROM dispatches').get() as { c: number }).c,
+        stock_movements: (await db.prepare('SELECT COUNT(*) as c FROM stock_movements').get() as { c: number }).c,
+        journal_entries: (await db.prepare('SELECT COUNT(*) as c FROM journal_entries').get() as { c: number }).c,
       },
       data: {
-        parties: db.prepare('SELECT * FROM parties').all(),
-        products: db.prepare('SELECT * FROM products').all(),
-        sales_orders: db.prepare('SELECT * FROM sales_orders').all(),
-        sales_invoices: db.prepare('SELECT * FROM sales_invoices').all(),
-        dispatches: db.prepare('SELECT * FROM dispatches').all(),
-        purchase_orders: db.prepare('SELECT * FROM purchase_orders').all(),
-        goods_receipts: db.prepare('SELECT * FROM goods_receipts').all(),
-        purchase_bills: db.prepare('SELECT * FROM purchase_bills').all(),
-        boms: db.prepare('SELECT * FROM boms').all(),
-        production_orders: db.prepare('SELECT * FROM production_orders').all(),
-        stock_balances: db.prepare('SELECT * FROM stock_balances').all(),
-        stock_movements: db.prepare('SELECT * FROM stock_movements').all(),
-        customer_receipts: db.prepare('SELECT * FROM customer_receipts').all(),
-        supplier_payments: db.prepare('SELECT * FROM supplier_payments').all(),
-        followups: db.prepare('SELECT * FROM followups').all(),
-        complaints: db.prepare('SELECT * FROM complaints').all(),
-        journal_entries: db.prepare('SELECT * FROM journal_entries').all(),
-        journal_entry_lines: db.prepare('SELECT * FROM journal_entry_lines').all(),
+        parties: await db.prepare('SELECT * FROM parties').all(),
+        products: await db.prepare('SELECT * FROM products').all(),
+        sales_orders: await db.prepare('SELECT * FROM sales_orders').all(),
+        sales_invoices: await db.prepare('SELECT * FROM sales_invoices').all(),
+        dispatches: await db.prepare('SELECT * FROM dispatches').all(),
+        purchase_orders: await db.prepare('SELECT * FROM purchase_orders').all(),
+        goods_receipts: await db.prepare('SELECT * FROM goods_receipts').all(),
+        purchase_bills: await db.prepare('SELECT * FROM purchase_bills').all(),
+        boms: await db.prepare('SELECT * FROM boms').all(),
+        production_orders: await db.prepare('SELECT * FROM production_orders').all(),
+        stock_balances: await db.prepare('SELECT * FROM stock_balances').all(),
+        stock_movements: await db.prepare('SELECT * FROM stock_movements').all(),
+        customer_receipts: await db.prepare('SELECT * FROM customer_receipts').all(),
+        supplier_payments: await db.prepare('SELECT * FROM supplier_payments').all(),
+        followups: await db.prepare('SELECT * FROM followups').all(),
+        complaints: await db.prepare('SELECT * FROM complaints').all(),
+        journal_entries: await db.prepare('SELECT * FROM journal_entries').all(),
+        journal_entry_lines: await db.prepare('SELECT * FROM journal_entry_lines').all(),
       },
     };
-    recordAudit(req.authUser!.name, 'BACKUP', 'Settings', 'DB-SNAPSHOT', 'Exported local ERP JSON backup snapshot');
+    await recordAudit(req.authUser!.name, 'BACKUP', 'Settings', 'DB-SNAPSHOT', 'Exported local ERP JSON backup snapshot');
     res.json(backup);
-  });
+  }));
 
   return router;
 }

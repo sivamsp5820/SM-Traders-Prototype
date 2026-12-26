@@ -1,0 +1,10 @@
+node_modules
+.git
+.agents
+.env
+.env.*
+!.env.example
+data
+dist
+dist-win
+samples

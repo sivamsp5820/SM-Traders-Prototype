@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Eye, Plus } from 'lucide-react';
+import { BookOpen, Edit2, Eye, HelpCircle, Plus } from 'lucide-react';
 import { apiRequest, exportToCsv } from '../lib/api';
 import { computeCreditUtilization } from '../lib/uiTheme';
 import { formatINR } from '../shared/erpEngine';
@@ -61,18 +61,29 @@ export function MastersView({
 
   // Party Modal & Inspector Drawer
   const [partyModal, setPartyModal] = useState(false);
+  const [editingPartyId, setEditingPartyId] = useState<number | null>(null);
   const [inspectedParty, setInspectedParty] = useState<Party | null>(null);
   const [partyErrors, setPartyErrors] = useState<ValidationErrors>({});
   const [productErrors, setProductErrors] = useState<ValidationErrors>({});
+  const [showQuickCat, setShowQuickCat] = useState(false);
+  const [quickCatName, setQuickCatName] = useState('');
   const [partyForm, setPartyForm] = useState({
     party_code: '',
     name: '',
+    legal_name: '',
     party_type: 'Customer',
+    gst_type: 'Registered',
+    tax_preference: 'Taxable',
+    region_code: 'VNR',
     contact_person: '',
     mobile: '',
     email: '',
     address: '',
-    city: 'Chennai',
+    address_line2: '',
+    landmark: '',
+    shipping_address: '',
+    shipping_same_as_billing: true,
+    city: 'Virudhunagar',
     state: 'Tamil Nadu',
     pincode: '',
     gstin: '',
@@ -89,12 +100,13 @@ export function MastersView({
     product_name: '',
     category_id: '1',
     unit_id: '1',
-    product_type: 'Trading Product',
-    hsn_code: '',
+    product_type: 'Finished Good',
+    hsn_code: '13019013',
+    tax_preference: 'Taxable',
     purchase_price: '0',
     selling_price: '0',
     mrp: '0',
-    gst_rate: '18',
+    gst_rate: '5',
     reorder_level: '15',
     opening_stock: '0',
     warehouse_id: '1',
@@ -129,6 +141,73 @@ export function MastersView({
     void loadAll();
   }, []);
 
+  const generatePartyCode = (type: string) => {
+    const prefix = type === 'Supplier' ? 'SUPP-' : 'CUST-';
+    return `${prefix}${String(parties.length + 1).padStart(4, '0')}`;
+  };
+
+  const openNewPartyModal = () => {
+    setEditingPartyId(null);
+    setPartyErrors({});
+    setPartyForm({
+      party_code: generatePartyCode('Customer'),
+      name: '',
+      legal_name: '',
+      party_type: 'Customer',
+      gst_type: 'Registered',
+      tax_preference: 'Taxable',
+      region_code: 'VNR',
+      contact_person: '',
+      mobile: '',
+      email: '',
+      address: '',
+      address_line2: '',
+      landmark: '',
+      shipping_address: '',
+      shipping_same_as_billing: true,
+      city: 'Virudhunagar',
+      state: 'Tamil Nadu',
+      pincode: '',
+      gstin: '',
+      opening_balance: '0',
+      balance_type: 'Receivable',
+      credit_limit: '250000',
+      credit_days: '30',
+    });
+    setPartyModal(true);
+  };
+
+  const openEditPartyModal = (p: Party) => {
+    setEditingPartyId(p.id);
+    setPartyErrors({});
+    setPartyForm({
+      party_code: p.party_code,
+      name: p.name,
+      legal_name: p.legal_name || '',
+      party_type: p.party_type,
+      gst_type: p.gst_type || (p.gstin ? 'Registered' : 'Unregistered'),
+      tax_preference: p.tax_preference || 'Taxable',
+      region_code: p.region_code || '',
+      contact_person: p.contact_person || '',
+      mobile: p.mobile || '',
+      email: p.email || '',
+      address: p.address || '',
+      address_line2: p.address_line2 || '',
+      landmark: p.landmark || '',
+      shipping_address: p.shipping_address || p.address || '',
+      shipping_same_as_billing: p.shipping_same_as_billing === undefined ? true : Boolean(p.shipping_same_as_billing),
+      city: p.city || 'Virudhunagar',
+      state: p.state || 'Tamil Nadu',
+      pincode: p.pincode || '',
+      gstin: p.gstin || '',
+      opening_balance: String(p.opening_balance ?? 0),
+      balance_type: p.balance_type || 'Receivable',
+      credit_limit: String(p.credit_limit ?? 0),
+      credit_days: String(p.credit_days ?? 30),
+    });
+    setPartyModal(true);
+  };
+
   const handleCreateParty = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -140,44 +219,36 @@ export function MastersView({
       credit_limit: partyForm.credit_limit,
       credit_days: partyForm.credit_days,
     });
-    if (!partyForm.party_code.trim()) {
+    if (!editingPartyId && !partyForm.party_code.trim()) {
       errs.party_code = 'Party code is required.';
     }
     setPartyErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
     try {
-      await apiRequest('/parties', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...partyForm,
-          gstin: partyForm.gstin.trim().toUpperCase(),
-          opening_balance: Number(partyForm.opening_balance || 0),
-          credit_limit: Number(partyForm.credit_limit || 0),
-          credit_days: Number(partyForm.credit_days || 30),
-        }),
-      });
-      const createdName = partyForm.name;
+      const payload = {
+        ...partyForm,
+        gstin: partyForm.gstin.trim().toUpperCase(),
+        opening_balance: Number(partyForm.opening_balance || 0),
+        credit_limit: Number(partyForm.credit_limit || 0),
+        credit_days: Number(partyForm.credit_days || 30),
+      };
+      if (editingPartyId) {
+        await apiRequest(`/parties/${editingPartyId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        toast.success('Party updated', `${partyForm.name} changes saved.`);
+      } else {
+        await apiRequest('/parties', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        toast.success('Party added', `${partyForm.name} saved to Party Master.`);
+      }
       setPartyModal(false);
+      setEditingPartyId(null);
       setPartyErrors({});
-      setPartyForm({
-        party_code: '',
-        name: '',
-        party_type: 'Customer',
-        contact_person: '',
-        mobile: '',
-        email: '',
-        address: '',
-        city: 'Chennai',
-        state: 'Tamil Nadu',
-        pincode: '',
-        gstin: '',
-        opening_balance: '0',
-        balance_type: 'Receivable',
-        credit_limit: '250000',
-        credit_days: '30',
-      });
-      toast.success('Party added', `${createdName} saved to Party Master.`);
       await loadAll();
     } catch (err) {
       setError((err as Error).message);
@@ -220,8 +291,9 @@ export function MastersView({
         product_name: '',
         category_id: '1',
         unit_id: '1',
-        product_type: 'Trading Product',
-        hsn_code: '',
+        product_type: 'Finished Good',
+        hsn_code: '13019013',
+        tax_preference: 'Taxable',
         purchase_price: '0',
         selling_price: '0',
         mrp: '0',
@@ -367,10 +439,7 @@ export function MastersView({
             {tab === 'parties' && canWrite && (
               <button
                 type="button"
-                onClick={() => {
-                  setPartyErrors({});
-                  setPartyModal(true);
-                }}
+                onClick={openNewPartyModal}
                 className={btnPrimary}
               >
                 <Plus className="w-4 h-4" />
@@ -486,15 +555,27 @@ export function MastersView({
                         {formatINR(p.outstanding_payable ?? 0)}
                       </td>
                       <td className="py-2.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setInspectedParty(p)}
+                            title="Inspect party details"
                             aria-label={`Inspect party ${p.name}`}
                             className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
+                          {canWrite && (
+                            <button
+                              type="button"
+                              onClick={() => openEditPartyModal(p)}
+                              title="Edit party"
+                              aria-label={`Edit party ${p.name}`}
+                              className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onOpenPartyLedger(p.id)}
@@ -660,38 +741,41 @@ export function MastersView({
         </div>
       )}
 
-      {/* New Party Modal */}
+      {/* New / Edit Party Modal */}
       <Modal
         open={partyModal}
-        title="Add New Party"
-        subtitle="Create a Customer, Supplier, or Dual-Role trading partner with GST and credit terms."
+        title={editingPartyId ? 'Edit Party Details' : 'Add New Party'}
+        subtitle="Configure Customer or Supplier with GST classification, region code, billing/shipping addresses, and credit terms."
         onClose={() => setPartyModal(false)}
       >
         <form onSubmit={handleCreateParty} noValidate className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <Field label="Party Code" id="party-code" required error={partyErrors.party_code}>
               <input
                 id="party-code"
-                placeholder="CUST-004"
+                disabled={Boolean(editingPartyId)}
+                placeholder="CUST-0001"
                 value={partyForm.party_code}
                 onChange={(e) => {
-                  setPartyForm({ ...partyForm, party_code: e.target.value });
+                  setPartyForm({ ...partyForm, party_code: e.target.value.toUpperCase() });
                   if (partyErrors.party_code) setPartyErrors({ ...partyErrors, party_code: '' });
                 }}
-                className={inputCls}
+                className={`${inputCls} num uppercase disabled:opacity-60`}
               />
             </Field>
             <Field label="Party Type" id="party-type" required>
               <select
                 id="party-type"
                 value={partyForm.party_type}
-                onChange={(e) =>
-                  setPartyForm({
-                    ...partyForm,
-                    party_type: e.target.value,
-                    balance_type: e.target.value === 'Supplier' ? 'Payable' : 'Receivable',
-                  })
-                }
+                onChange={(e) => {
+                  const nextType = e.target.value;
+                  setPartyForm((prev) => ({
+                    ...prev,
+                    party_type: nextType,
+                    party_code: editingPartyId ? prev.party_code : generatePartyCode(nextType),
+                    balance_type: nextType === 'Supplier' ? 'Payable' : 'Receivable',
+                  }));
+                }}
                 className={inputCls}
               >
                 <option value="Customer">Customer</option>
@@ -699,7 +783,22 @@ export function MastersView({
                 <option value="Both">Both</option>
               </select>
             </Field>
-            <Field label="GSTIN" id="party-gstin" error={partyErrors.gstin} hint="Optional 15-char GSTIN">
+            <Field label="Region Code" id="party-region" hint="e.g. VNR, K, C, T, G">
+              <input
+                id="party-region"
+                list="region-code-list"
+                placeholder="VNR"
+                value={partyForm.region_code}
+                onChange={(e) => setPartyForm({ ...partyForm, region_code: e.target.value.toUpperCase() })}
+                className={`${inputCls} uppercase`}
+              />
+              <datalist id="region-code-list">
+                {Array.from(new Set(['VNR', 'MDU', 'CHN', 'CBE', 'TRY', 'SLM', 'K', 'C', 'T', 'G', 'B', 'A', ...parties.map((p) => p.region_code || '').filter(Boolean)])).map((rc) => (
+                  <option key={rc} value={rc} />
+                ))}
+              </datalist>
+            </Field>
+            <Field label="GSTIN" id="party-gstin" error={partyErrors.gstin} hint="15-char GSTIN">
               <input
                 id="party-gstin"
                 placeholder="33AAAAA0000A1Z5"
@@ -713,18 +812,68 @@ export function MastersView({
             </Field>
           </div>
 
-          <Field label="Business / Party Name" id="party-name" required error={partyErrors.name}>
-            <input
-              id="party-name"
-              placeholder="e.g. Apex Switchgear Industries"
-              value={partyForm.name}
-              onChange={(e) => {
-                setPartyForm({ ...partyForm, name: e.target.value });
-                if (partyErrors.name) setPartyErrors({ ...partyErrors, name: '' });
-              }}
-              className={inputCls}
-            />
-          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Business / Trade Name" id="party-name" required error={partyErrors.name}>
+              <input
+                id="party-name"
+                placeholder="e.g. SKM Maligai Store"
+                value={partyForm.name}
+                onChange={(e) => {
+                  setPartyForm({ ...partyForm, name: e.target.value });
+                  if (partyErrors.name) setPartyErrors({ ...partyErrors, name: '' });
+                }}
+                className={inputCls}
+              />
+            </Field>
+            <Field label="Legal Name (as per GST)" id="party-legal-name">
+              <input
+                id="party-legal-name"
+                placeholder="Optional legal entity name"
+                value={partyForm.legal_name}
+                onChange={(e) => setPartyForm({ ...partyForm, legal_name: e.target.value })}
+                className={inputCls}
+              />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <Field label="GST Type" id="party-gst-type">
+              <select
+                id="party-gst-type"
+                value={partyForm.gst_type}
+                onChange={(e) => setPartyForm({ ...partyForm, gst_type: e.target.value })}
+                className={inputCls}
+              >
+                <option value="Registered">Registered</option>
+                <option value="Unregistered">Unregistered</option>
+                <option value="Composition">Composition</option>
+              </select>
+            </Field>
+            <Field label="Tax Preference" id="party-tax-pref">
+              <select
+                id="party-tax-pref"
+                value={partyForm.tax_preference}
+                onChange={(e) => setPartyForm({ ...partyForm, tax_preference: e.target.value })}
+                className={inputCls}
+              >
+                <option value="Taxable">Taxable</option>
+                <option value="Exempt">Exempt</option>
+              </select>
+            </Field>
+            <div className="pb-1">
+              <span
+                className={`inline-flex items-center px-2.5 py-1.5 rounded text-xs font-semibold border ${
+                  (partyForm.state || '').trim().toLowerCase() === 'tamil nadu'
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {(partyForm.state || '').trim().toLowerCase() === 'tamil nadu'
+                  ? 'Intra-State: CGST + SGST'
+                  : 'Inter-State: IGST'}
+              </span>
+            </div>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <Field label="Contact Person" id="party-contact">
@@ -761,38 +910,108 @@ export function MastersView({
             </Field>
           </div>
 
-          <Field label="Billing Address" id="party-addr">
-            <input
-              id="party-addr"
-              value={partyForm.address}
-              onChange={(e) => setPartyForm({ ...partyForm, address: e.target.value })}
-              className={inputCls}
-            />
-          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Field label="Address Line 1 (Billing)" id="party-addr">
+              <input
+                id="party-addr"
+                placeholder="Door No, Street Name"
+                value={partyForm.address}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPartyForm((prev) => ({
+                    ...prev,
+                    address: val,
+                    shipping_address: prev.shipping_same_as_billing ? val : prev.shipping_address,
+                  }));
+                }}
+                className={inputCls}
+              />
+            </Field>
+            <Field label="Address Line 2" id="party-addr2">
+              <input
+                id="party-addr2"
+                placeholder="Area / Locality"
+                value={partyForm.address_line2}
+                onChange={(e) => setPartyForm({ ...partyForm, address_line2: e.target.value })}
+                className={inputCls}
+              />
+            </Field>
+            <Field label="Landmark" id="party-landmark">
+              <input
+                id="party-landmark"
+                placeholder="Near Bus Stand / Temple"
+                value={partyForm.landmark}
+                onChange={(e) => setPartyForm({ ...partyForm, landmark: e.target.value })}
+                className={inputCls}
+              />
+            </Field>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--erp-ink-secondary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={partyForm.shipping_same_as_billing}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setPartyForm((prev) => ({
+                    ...prev,
+                    shipping_same_as_billing: checked,
+                    shipping_address: checked ? prev.address : prev.shipping_address,
+                  }));
+                }}
+                className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              Shipping address same as billing address
+            </label>
+            <Field label="Shipping Address" id="party-ship-addr">
+              <input
+                id="party-ship-addr"
+                disabled={partyForm.shipping_same_as_billing}
+                value={partyForm.shipping_same_as_billing ? partyForm.address : partyForm.shipping_address}
+                onChange={(e) => setPartyForm({ ...partyForm, shipping_address: e.target.value })}
+                placeholder="Enter delivery / shipping address"
+                className={`${inputCls} disabled:opacity-60 disabled:cursor-not-allowed`}
+              />
+            </Field>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <Field label="City" id="party-city">
               <input
                 id="party-city"
+                list="tn-city-list"
                 value={partyForm.city}
                 onChange={(e) => setPartyForm({ ...partyForm, city: e.target.value })}
                 className={inputCls}
               />
+              <datalist id="tn-city-list">
+                {['Virudhunagar', 'Madurai', 'Chennai', 'Coimbatore', 'Trichy', 'Salem', 'Tirunelveli', 'Peravoorani', 'Pattukottai', 'Cuddalore', 'Theni', 'Gingee', 'Kollam', 'Trivandrum', 'Bengaluru'].map((c) => (
+                  <option key={c} value={c} />
+                ))}
+              </datalist>
             </Field>
             <Field label="State" id="party-state">
               <input
                 id="party-state"
+                list="indian-state-list"
                 value={partyForm.state}
                 onChange={(e) => setPartyForm({ ...partyForm, state: e.target.value })}
                 className={inputCls}
               />
+              <datalist id="indian-state-list">
+                {['Tamil Nadu', 'Kerala', 'Karnataka', 'Andhra Pradesh', 'Telangana', 'Puducherry', 'Maharashtra', 'Gujarat', 'Delhi'].map((s) => (
+                  <option key={s} value={s} />
+                ))}
+              </datalist>
             </Field>
             <Field label="PIN Code" id="party-pin">
               <input
                 id="party-pin"
+                placeholder="626003"
                 value={partyForm.pincode}
                 onChange={(e) => setPartyForm({ ...partyForm, pincode: e.target.value })}
-                className={inputCls}
+                className={`${inputCls} num`}
               />
             </Field>
           </div>
@@ -804,17 +1023,19 @@ export function MastersView({
                 type="number"
                 min="0"
                 step="0.01"
+                disabled={Boolean(editingPartyId)}
                 value={partyForm.opening_balance}
                 onChange={(e) => setPartyForm({ ...partyForm, opening_balance: e.target.value })}
-                className={inputCls}
+                className={`${inputCls} disabled:opacity-60`}
               />
             </Field>
             <Field label="Balance Type" id="party-bal-type">
               <select
                 id="party-bal-type"
+                disabled={Boolean(editingPartyId)}
                 value={partyForm.balance_type}
                 onChange={(e) => setPartyForm({ ...partyForm, balance_type: e.target.value })}
-                className={inputCls}
+                className={`${inputCls} disabled:opacity-60`}
               >
                 <option value="Receivable">Receivable</option>
                 <option value="Payable">Payable</option>
@@ -837,7 +1058,7 @@ export function MastersView({
               Cancel
             </button>
             <button type="submit" className={btnPrimary}>
-              Save Party
+              {editingPartyId ? 'Update Party' : 'Save Party'}
             </button>
           </div>
         </form>
@@ -847,21 +1068,21 @@ export function MastersView({
       <Modal
         open={productModal}
         title="Add New Product"
-        subtitle="Register raw material, finished good, or trading product with pricing, GST, and opening stock."
+        subtitle="Register raw material, packaging, semi-finished, or finished asafoetida product with HSN, tax preference, and opening stock."
         onClose={() => setProductModal(false)}
       >
         <form onSubmit={handleCreateProduct} noValidate className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <Field label="Product Code / SKU" id="prod-code" required error={productErrors.product_code}>
               <input
                 id="prod-code"
-                placeholder="TR-RLY-24V"
+                placeholder="FG-KAY-10G"
                 value={productForm.product_code}
                 onChange={(e) => {
-                  setProductForm({ ...productForm, product_code: e.target.value });
+                  setProductForm({ ...productForm, product_code: e.target.value.toUpperCase() });
                   if (productErrors.product_code) setProductErrors({ ...productErrors, product_code: '' });
                 }}
-                className={inputCls}
+                className={`${inputCls} num uppercase`}
               />
             </Field>
             <Field label="Product Type" id="prod-type" required>
@@ -872,25 +1093,69 @@ export function MastersView({
                 className={inputCls}
               >
                 <option value="Raw Material">Raw Material</option>
+                <option value="Packaging Material">Packaging Material</option>
+                <option value="Semi-Finished">Semi-Finished</option>
                 <option value="Finished Good">Finished Good</option>
                 <option value="Trading Product">Trading Product</option>
               </select>
             </Field>
-            <Field label="HSN Code" id="prod-hsn">
+            <Field label="HSN Code" id="prod-hsn" hint="13019013 (Hing 5%)">
               <input
                 id="prod-hsn"
-                placeholder="8536"
+                list="hsn-suggest-list"
+                placeholder="13019013"
                 value={productForm.hsn_code}
-                onChange={(e) => setProductForm({ ...productForm, hsn_code: e.target.value })}
-                className={inputCls}
+                onChange={(e) => {
+                  const hsn = e.target.value.trim();
+                  const hsnRates: Record<string, string> = {
+                    '13019013': '5',
+                    '13019020': '5',
+                    '3923': '18',
+                    '4821': '18',
+                    '4819': '18',
+                    '1101': '0',
+                  };
+                  setProductForm((prev) => ({
+                    ...prev,
+                    hsn_code: hsn,
+                    gst_rate: prev.tax_preference === 'Exempt' ? '0' : (hsnRates[hsn] ?? prev.gst_rate),
+                  }));
+                }}
+                className={`${inputCls} num`}
               />
+              <datalist id="hsn-suggest-list">
+                <option value="13019013">13019013 - Asafoetida / Kayapodi (5% GST)</option>
+                <option value="13019020">13019020 - Gum / Edible Resin (5% GST)</option>
+                <option value="3923">3923 - Plastic Containers & Jars (18% GST)</option>
+                <option value="4821">4821 - Printed Labels & Stickers (18% GST)</option>
+                <option value="4819">4819 - Corrugated Boxes (18% GST)</option>
+                <option value="1101">1101 - Maida / Flour (0% Exempt)</option>
+              </datalist>
+            </Field>
+            <Field label="Tax Preference" id="prod-tax-pref">
+              <select
+                id="prod-tax-pref"
+                value={productForm.tax_preference}
+                onChange={(e) => {
+                  const pref = e.target.value;
+                  setProductForm((prev) => ({
+                    ...prev,
+                    tax_preference: pref,
+                    gst_rate: pref === 'Exempt' ? '0' : prev.gst_rate === '0' ? '5' : prev.gst_rate,
+                  }));
+                }}
+                className={inputCls}
+              >
+                <option value="Taxable">Taxable</option>
+                <option value="Exempt">Exempt (0%)</option>
+              </select>
             </Field>
           </div>
 
           <Field label="Product Name" id="prod-name" required error={productErrors.product_name}>
             <input
               id="prod-name"
-              placeholder="e.g. 24V DC Industrial Control Relay"
+              placeholder="e.g. SM 10gm Kayapodi / Asafoetida Powder"
               value={productForm.product_name}
               onChange={(e) => {
                 setProductForm({ ...productForm, product_name: e.target.value });
@@ -901,7 +1166,54 @@ export function MastersView({
           </Field>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <Field label="Category" id="prod-cat" required>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="prod-cat" className="text-xs font-semibold text-[var(--erp-ink-secondary)] inline-flex items-center gap-1">
+                  Category <span className="text-rose-500">*</span>
+                  <span title="Group items into Raw Materials, Packaging, Semi-Finished, or Finished Goods for stock reports." className="text-[var(--erp-ink-muted)] cursor-help">
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickCat((v) => !v)}
+                  className="text-[11px] font-semibold erp-accent-text hover:underline cursor-pointer"
+                >
+                  {showQuickCat ? 'Close' : '+ Add Category'}
+                </button>
+              </div>
+              {showQuickCat && (
+                <div className="flex gap-1.5 mb-1.5">
+                  <input
+                    value={quickCatName}
+                    onChange={(e) => setQuickCatName(e.target.value)}
+                    placeholder="New category name"
+                    className={`${inputCls} text-xs py-1`}
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!quickCatName.trim()) return;
+                      try {
+                        const res = await apiRequest<{ id: number }>('/lookups/categories', {
+                          method: 'POST',
+                          body: JSON.stringify({ name: quickCatName.trim(), code: quickCatName.trim().slice(0, 6).toUpperCase() }),
+                        });
+                        setQuickCatName('');
+                        setShowQuickCat(false);
+                        await loadAll();
+                        setProductForm((prev) => ({ ...prev, category_id: String(res.id) }));
+                        toast.success('Category added');
+                      } catch (err) {
+                        toast.error('Failed to add category', (err as Error).message);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded bg-teal-700 text-white text-xs font-semibold"
+                  >
+                    Add
+                  </button>
+                </div>
+              )}
               <select
                 id="prod-cat"
                 value={productForm.category_id}
@@ -914,7 +1226,7 @@ export function MastersView({
                   </option>
                 ))}
               </select>
-            </Field>
+            </div>
             <Field label="Unit" id="prod-unit" required>
               <select
                 id="prod-unit"
@@ -932,9 +1244,10 @@ export function MastersView({
             <Field label="GST Rate (%)" id="prod-gst">
               <select
                 id="prod-gst"
-                value={productForm.gst_rate}
+                disabled={productForm.tax_preference === 'Exempt'}
+                value={productForm.tax_preference === 'Exempt' ? '0' : productForm.gst_rate}
                 onChange={(e) => setProductForm({ ...productForm, gst_rate: e.target.value })}
-                className={inputCls}
+                className={`${inputCls} disabled:opacity-60`}
               >
                 {(lookups?.tax_rates ?? []).map((t) => (
                   <option key={t.id} value={t.rate}>
@@ -968,7 +1281,13 @@ export function MastersView({
                 className={inputCls}
               />
             </Field>
-            <Field label="Reorder Level" id="prod-reorder">
+            <div>
+              <label htmlFor="prod-reorder" className="text-xs font-semibold text-[var(--erp-ink-secondary)] inline-flex items-center gap-1 mb-1">
+                Re-order Level
+                <span title="Minimum stock threshold before a Low Stock alert appears on the Dashboard and Inventory screen." className="text-[var(--erp-ink-muted)] cursor-help">
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </span>
+              </label>
               <input
                 id="prod-reorder"
                 type="number"
@@ -977,7 +1296,7 @@ export function MastersView({
                 onChange={(e) => setProductForm({ ...productForm, reorder_level: e.target.value })}
                 className={inputCls}
               />
-            </Field>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

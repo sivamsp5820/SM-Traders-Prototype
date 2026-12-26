@@ -20,6 +20,7 @@ import {
   db,
   getAccountIdByCode,
   getStockBalance,
+  hashPassword,
   nextDocNumber,
   postBalancedJournal,
   postStockMovement,
@@ -51,13 +52,12 @@ const LOOKUP_ALLOWLIST: Record<string, { table: string; fields: string[] }> = {
   expense_categories: { table: 'expense_categories', fields: ['name'] },
 };
 
-export function createSessionForUser(userId: number) {
-  const user = db
-    .prepare('SELECT id, name, username, email, role FROM users WHERE id = ? AND is_active = 1')
+export async function createSessionForUser(userId: number) {
+  const user = await db.prepare('SELECT id, name, username, email, role FROM users WHERE id = ? AND is_active = 1')
     .get(userId) as { id: number; name: string; username: string; email: string; role: RoleName } | undefined;
   if (!user) throw new Error('User not found or inactive');
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO user_sessions (token, user_id, created_at) VALUES (?, ?, ?)').run(
+  await db.prepare('INSERT INTO user_sessions (token, user_id, created_at) VALUES (?, ?, ?)').run(
     token,
     user.id,
     new Date().toISOString()
@@ -71,15 +71,14 @@ export function createSessionForUser(userId: number) {
   };
 }
 
-export function authMiddleware(req: AuthedRequest, res: Response, next: NextFunction) {
+export async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
   const token = authHeader.slice(7).trim();
-  const row = db
-    .prepare(
+  const row = await db.prepare(
       `SELECT u.id, u.name, u.username, u.email, u.role
        FROM user_sessions s
        JOIN users u ON u.id = s.user_id
@@ -114,30 +113,26 @@ export function requirePerm(perm: PermissionKey) {
   };
 }
 
-export function getCompanySetting(key: string, fallback = ''): string {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined;
+export async function getCompanySetting(key: string, fallback = ''): Promise<string> {
+  const row = await db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined;
   return row ? row.value : fallback;
 }
 
-export function computePartyBalances(partyId: number) {
-  const party = db
-    .prepare('SELECT opening_balance, balance_type FROM parties WHERE id = ?')
+export async function computePartyBalances(partyId: number) {
+  const party = await db.prepare('SELECT opening_balance, balance_type FROM parties WHERE id = ?')
     .get(partyId) as { opening_balance: number; balance_type: string } | undefined;
   if (!party) return { receivable: 0, payable: 0 };
 
-  const invSum = db
-    .prepare(`SELECT COALESCE(SUM(grand_total), 0) as total FROM sales_invoices WHERE party_id = ? AND status = 'Posted'`)
+  const invSum = await db.prepare(`SELECT COALESCE(SUM(grand_total), 0) as total FROM sales_invoices WHERE party_id = ? AND status = 'Posted'`)
     .get(partyId) as { total: number };
-  const allocRct = db
-    .prepare(
+  const allocRct = await db.prepare(
       `SELECT COALESCE(SUM(ra.allocated_amount), 0) as total
        FROM receipt_allocations ra
        JOIN customer_receipts cr ON cr.id = ra.receipt_id
        WHERE cr.party_id = ?`
     )
     .get(partyId) as { total: number };
-  const creditNotes = db
-    .prepare(
+  const creditNotes = await db.prepare(
       `SELECT COALESCE(SUM(jel.credit), 0) as total
        FROM journal_entry_lines jel
        JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -146,19 +141,16 @@ export function computePartyBalances(partyId: number) {
     )
     .get(partyId) as { total: number };
 
-  const billSum = db
-    .prepare(`SELECT COALESCE(SUM(grand_total), 0) as total FROM purchase_bills WHERE party_id = ? AND status = 'Posted'`)
+  const billSum = await db.prepare(`SELECT COALESCE(SUM(grand_total), 0) as total FROM purchase_bills WHERE party_id = ? AND status = 'Posted'`)
     .get(partyId) as { total: number };
-  const allocPay = db
-    .prepare(
+  const allocPay = await db.prepare(
       `SELECT COALESCE(SUM(pa.allocated_amount), 0) as total
        FROM payment_allocations pa
        JOIN supplier_payments sp ON sp.id = pa.payment_id
        WHERE sp.party_id = ?`
     )
     .get(partyId) as { total: number };
-  const debitNotes = db
-    .prepare(
+  const debitNotes = await db.prepare(
       `SELECT COALESCE(SUM(jel.debit), 0) as total
        FROM journal_entry_lines jel
        JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -184,15 +176,15 @@ export function computePartyBalances(partyId: number) {
   return { receivable, payable };
 }
 
-export function buildInvoiceList(whereClause = '', params: unknown[] = []) {
-  const invoices = db
-    .prepare(
-      `SELECT si.*, p.name as party_name, p.gstin as party_gstin, p.state as party_state,
+export async function buildInvoiceList(whereClause = '', params: unknown[] = []) {
+  const invoices = await db.prepare(
+      `SELECT si.*, p.name as party_name, p.gstin as party_gstin, p.city as party_city, p.state as party_state, p.pincode as party_pincode, p.mobile as party_mobile,
               so.order_number,
-              COALESCE((SELECT SUM(ra.allocated_amount) FROM receipt_allocations ra WHERE ra.invoice_id = si.id), 0) as paid_amount
+              COALESCE(alloc.paid_amount, 0) as paid_amount
        FROM sales_invoices si
        JOIN parties p ON p.id = si.party_id
        LEFT JOIN sales_orders so ON so.id = si.sales_order_id
+       LEFT JOIN (SELECT invoice_id, SUM(allocated_amount) as paid_amount FROM receipt_allocations GROUP BY invoice_id) alloc ON alloc.invoice_id = si.id
        ${whereClause}
        ORDER BY si.invoice_date DESC, si.id DESC`
     )
@@ -206,7 +198,7 @@ export function buildInvoiceList(whereClause = '', params: unknown[] = []) {
      WHERE sii.invoice_id = ?`
   );
 
-  return invoices.map((inv) => {
+  return Promise.all(invoices.map(async (inv) => {
     const grandTotal = Number(inv.grand_total);
     const paidAmount = Number(inv.paid_amount);
     const balanceDue = inv.status === 'Cancelled' ? 0 : Math.max(0, fromPaise(toPaise(grandTotal) - toPaise(paidAmount)));
@@ -214,9 +206,9 @@ export function buildInvoiceList(whereClause = '', params: unknown[] = []) {
       ...inv,
       paid_amount: paidAmount,
       balance_due: balanceDue,
-      items: itemStmt.all(inv.id),
+      items: await itemStmt.all(inv.id),
     };
-  });
+  }));
 }
 
 function getDateWindow(period: string, from?: string, to?: string): { start: string; end: string } {
@@ -231,110 +223,203 @@ function getDateWindow(period: string, from?: string, to?: string): { start: str
 
 export function createCoreRouter() {
   const router = express.Router();
+  const wrap =
+    (fn: (req: AuthedRequest, res: Response, next: NextFunction) => unknown) =>
+    (req: Request, res: Response, next: NextFunction) => {
+      Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+    };
 
-  // --- AUTH ---
-  router.post('/auth/bootstrap', (_req, res) => {
-    const admin = db.prepare(`SELECT id FROM users WHERE username = 'admin' AND is_active = 1`).get() as
+
+  // --- AUTH & FIRST-TIME SETUP ---
+  router.get('/auth/setup-status', wrap(async (_req, res) => {
+    const rows = await db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
+    const settings: Record<string, string> = {};
+    for (const r of rows) settings[r.key] = r.value;
+    const setupCompleted = settings.setup_completed === 'true';
+    res.json({ setupCompleted, settings });
+  }));
+
+  router.post('/auth/complete-setup', wrap(async (req, res) => {
+    const cur = await db.prepare("SELECT value FROM app_settings WHERE key = 'setup_completed'").get() as
+      | { value: string }
+      | undefined;
+    if (cur?.value === 'true') {
+      res.status(403).json({ error: 'Initial company setup has already been completed. Please sign in.' });
+      return;
+    }
+
+    const b = req.body as Record<string, unknown>;
+    const companyName = String(b.company_name || '').trim();
+    const companyAddress = String(b.company_address || '').trim();
+    const companyState = String(b.company_state || 'Tamil Nadu').trim();
+    const companyPhone = String(b.company_phone || '').trim();
+    const adminName = String(b.admin_name || '').trim();
+    const adminUsername = String(b.admin_username || 'admin').trim().toLowerCase();
+    const adminEmail = String(b.admin_email || '').trim();
+    const adminPassword = String(b.admin_password || '');
+
+    if (!companyName || !companyAddress || !companyPhone) {
+      res.status(400).json({ error: 'Company Name, Address, and Phone are required.' });
+      return;
+    }
+    if (!adminName || !adminUsername || !adminEmail || adminPassword.length < 6) {
+      res.status(400).json({ error: 'Admin Name, Username, Email, and Password (min 6 chars) are required.' });
+      return;
+    }
+
+    try {
+      const tx = db.transaction(async () => {
+        const settingPairs: Array<[string, string]> = [
+          ['company_name', companyName],
+          ['company_tagline', String(b.company_tagline || 'Manufacturer of Asafoetida').trim()],
+          ['company_tamil_tagline', String(b.company_tamil_tagline || 'கூட்டு பெருங்காயம் உற்பத்தியாளர்').trim()],
+          ['company_address', companyAddress],
+          ['company_state', companyState],
+          ['company_gstin', String(b.company_gstin || '').trim().toUpperCase()],
+          ['company_phone', companyPhone],
+          ['company_email', String(b.company_email || adminEmail).trim()],
+          ['bank_name', String(b.bank_name || '').trim()],
+          ['bank_account_name', String(b.bank_account_name || companyName.toUpperCase()).trim()],
+          ['bank_account_number', String(b.bank_account_number || '').trim()],
+          ['bank_ifsc', String(b.bank_ifsc || '').trim().toUpperCase()],
+          ['gpay_number', String(b.gpay_number || '').trim()],
+          ['jurisdiction_text', String(b.jurisdiction_text || `Subject to ${companyState} Jurisdiction`).trim()],
+          ['financial_year', String(b.financial_year || '2026-27').trim()],
+          ['paper_size', String(b.paper_size || 'A5').trim()],
+          ['setup_completed', 'true'],
+        ];
+        const upsertSetting = await db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value');
+        for (const [k, v] of settingPairs) await upsertSetting.run(k, v);
+
+        const pwHash = hashPassword(adminPassword);
+        const existingAdmin = await db.prepare('SELECT id FROM users WHERE username = ? OR id = 1 ORDER BY id ASC LIMIT 1')
+          .get(adminUsername) as { id: number } | undefined;
+
+        let adminId: number;
+        if (existingAdmin) {
+          await db.prepare(
+            `UPDATE users SET name = ?, username = ?, email = ?, role = 'Admin', password_hash = ?, is_active = 1 WHERE id = ?`
+          ).run(adminName, adminUsername, adminEmail, pwHash, existingAdmin.id);
+          adminId = existingAdmin.id;
+        } else {
+          const ins = await db.prepare(
+              `INSERT INTO users (name, username, email, role, password_hash, is_active, created_at)
+               VALUES (?, ?, ?, 'Admin', ?, 1, ?)`
+            )
+            .run(adminName, adminUsername, adminEmail, pwHash, new Date().toISOString());
+          adminId = Number(ins.lastInsertRowid);
+        }
+
+        await recordAudit(adminName, 'COMPLETE_SETUP', 'Settings', 'SETUP', `Completed first-time company setup for ${companyName}`);
+        return await createSessionForUser(adminId);
+      });
+
+      res.status(201).json(await tx());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  }));
+
+  router.post('/auth/bootstrap', wrap(async (_req, res) => {
+    const admin = await db.prepare(`SELECT id FROM users WHERE username = 'admin' AND is_active = 1`).get() as
       | { id: number }
       | undefined;
     if (!admin) {
       res.status(500).json({ error: 'Default admin account missing' });
       return;
     }
-    const session = createSessionForUser(admin.id);
+    const session = await createSessionForUser(admin.id);
     res.json(session);
-  });
+  }));
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', wrap(async (req, res) => {
     const { username, password } = req.body as { username?: string; password?: string };
     if (!username || !password) {
       res.status(400).json({ error: 'Username and password are required' });
       return;
     }
-    const user = db
-      .prepare('SELECT id, password_hash, is_active FROM users WHERE username = ?')
+    const user = await db.prepare('SELECT id, password_hash, is_active FROM users WHERE username = ?')
       .get(username.trim()) as { id: number; password_hash: string; is_active: number } | undefined;
     if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
       res.status(401).json({ error: 'Invalid username or password' });
       return;
     }
-    const session = createSessionForUser(user.id);
+    const session = await createSessionForUser(user.id);
     res.json(session);
-  });
+  }));
 
-  router.post('/auth/switch-user', authMiddleware, (req: AuthedRequest, res) => {
+  router.post('/auth/switch-user', authMiddleware, wrap(async (req: AuthedRequest, res) => {
     const { user_id } = req.body as { user_id?: number };
     if (!user_id) {
       res.status(400).json({ error: 'user_id is required' });
       return;
     }
     try {
-      const session = createSessionForUser(Number(user_id));
+      const session = await createSessionForUser(Number(user_id));
       res.json(session);
     } catch (err) {
       res.status(404).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/auth/me', authMiddleware, (req: AuthedRequest, res) => {
+  router.get('/auth/me', authMiddleware, wrap(async (req: AuthedRequest, res) => {
     res.json({ user: req.authUser });
-  });
+  }));
 
-  router.get('/auth/users', authMiddleware, (_req, res) => {
-    const users = db
-      .prepare('SELECT id, name, username, email, role, is_active, created_at FROM users ORDER BY id ASC')
+  router.get('/auth/users', authMiddleware, wrap(async (_req, res) => {
+    const users = await db.prepare('SELECT id, name, username, email, role, is_active, created_at FROM users ORDER BY id ASC')
       .all();
     res.json(users);
-  });
+  }));
 
   // --- DASHBOARD ---
-  router.get('/dashboard', authMiddleware, (req, res) => {
+  router.get('/dashboard', authMiddleware, wrap(async (req, res) => {
     const period = String(req.query.period || 'month');
     const from = req.query.from ? String(req.query.from) : undefined;
     const to = req.query.to ? String(req.query.to) : undefined;
     const win = getDateWindow(period, from, to);
 
-    const sumQuery = (sql: string, ...args: unknown[]) => {
-      const row = db.prepare(sql).get(...args) as { val: number };
+    const sumQuery = async (sql: string, ...args: unknown[]) => {
+      const row = await db.prepare(sql).get(...args) as { val: number };
       return fromPaise(toPaise(row?.val || 0));
     };
 
-    const periodSales = sumQuery(
+    const periodSales = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM sales_invoices WHERE status = 'Posted' AND invoice_date BETWEEN ? AND ?`,
       win.start,
       win.end
     );
-    const todaySales = sumQuery(
+    const todaySales = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM sales_invoices WHERE status = 'Posted' AND invoice_date = '2026-11-29'`
     );
-    const monthSales = sumQuery(
+    const monthSales = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM sales_invoices WHERE status = 'Posted' AND invoice_date BETWEEN '2026-11-01' AND '2026-11-30'`
     );
-    const yearSales = sumQuery(
+    const yearSales = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM sales_invoices WHERE status = 'Posted' AND invoice_date BETWEEN '2026-04-01' AND '2027-03-31'`
     );
-    const todayPurchases = sumQuery(
+    const todayPurchases = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM purchase_bills WHERE status = 'Posted' AND bill_date = '2026-11-29'`
     );
-    const monthPurchases = sumQuery(
+    const monthPurchases = await sumQuery(
       `SELECT COALESCE(SUM(grand_total), 0) as val FROM purchase_bills WHERE status = 'Posted' AND bill_date BETWEEN ? AND ?`,
       win.start,
       win.end
     );
-    const collectionsReceived = sumQuery(
+    const collectionsReceived = await sumQuery(
       `SELECT COALESCE(SUM(amount), 0) as val FROM customer_receipts WHERE receipt_date BETWEEN ? AND ?`,
       win.start,
       win.end
     );
 
-    const parties = db.prepare('SELECT id, party_type FROM parties WHERE is_active = 1').all() as Array<{
+    const parties = await db.prepare('SELECT id, party_type FROM parties WHERE is_active = 1').all() as Array<{
       id: number;
       party_type: string;
     }>;
     let customerOutstandingPaise = 0;
     let supplierPayablesPaise = 0;
     for (const p of parties) {
-      const b = computePartyBalances(p.id);
+      const b = await computePartyBalances(p.id);
       if (p.party_type === 'Customer' || p.party_type === 'Both') {
         customerOutstandingPaise += toPaise(Math.max(0, b.receivable));
       }
@@ -344,17 +429,15 @@ export function createCoreRouter() {
     }
 
     const pendingSalesOrders = (
-      db
-        .prepare(`SELECT COUNT(*) as c FROM sales_orders WHERE status IN ('Draft', 'Approved', 'Partially Invoiced')`)
+      await db.prepare(`SELECT COUNT(*) as c FROM sales_orders WHERE status IN ('Draft', 'Approved', 'Partially Invoiced')`)
         .get() as { c: number }
     ).c;
 
-    const pendingDispatchList = buildInvoiceList(
+    const pendingDispatchList = await buildInvoiceList(
       `WHERE si.status = 'Posted' AND si.dispatch_status IN ('Pending', 'Partially Dispatched')`
     );
 
-    const stockRows = db
-      .prepare(
+    const stockRows = await db.prepare(
         `SELECT sb.product_id, pr.product_code, pr.product_name, pr.product_type, pc.name as category_name,
                 u.name as unit_name, sb.warehouse_id, w.name as warehouse_name, sb.quantity, sb.reserved_quantity,
                 pr.reorder_level, pr.purchase_price
@@ -400,8 +483,7 @@ export function createCoreRouter() {
       stockCatMap.set(t, prev);
     }
 
-    const activeProductionList = db
-      .prepare(
+    const activeProductionList = await db.prepare(
         `SELECT po.*, pr.product_name as finished_product_name, pr.product_code as finished_product_code,
                 b.bom_code, w.name as warehouse_name
          FROM production_orders po
@@ -414,16 +496,14 @@ export function createCoreRouter() {
       .all();
 
     const overdueFollowups = (
-      db
-        .prepare(
+      await db.prepare(
           `SELECT COUNT(*) as c FROM followups
            WHERE status != 'Completed' AND COALESCE(next_followup_date, scheduled_date) < '2026-11-29'`
         )
         .get() as { c: number }
     ).c;
 
-    const upcomingFollowups = db
-      .prepare(
+    const upcomingFollowups = await db.prepare(
         `SELECT f.*, p.name as party_name, p.mobile as party_mobile, p.email as party_email, p.address as party_address
          FROM followups f
          JOIN parties p ON p.id = f.party_id
@@ -443,14 +523,14 @@ export function createCoreRouter() {
       { month: 'Nov', sales: monthSales, purchases: monthPurchases, collections: collectionsReceived },
     ];
 
-    const loadOpenReceivables = () => {
-      const rows = db
-        .prepare(
+    const loadOpenReceivables = async () => {
+      const rows = await db.prepare(
           `SELECT si.id, si.invoice_number, si.party_id, p.name as party_name,
                   si.invoice_date, si.due_date, si.grand_total, si.status,
-                  COALESCE((SELECT SUM(ra.allocated_amount) FROM receipt_allocations ra WHERE ra.invoice_id = si.id), 0) as paid_amount
+                  COALESCE(alloc.paid_amount, 0) as paid_amount
            FROM sales_invoices si
            JOIN parties p ON p.id = si.party_id
+           LEFT JOIN (SELECT invoice_id, SUM(allocated_amount) as paid_amount FROM receipt_allocations GROUP BY invoice_id) alloc ON alloc.invoice_id = si.id
            WHERE si.status = 'Posted'`
         )
         .all() as Array<{
@@ -478,12 +558,12 @@ export function createCoreRouter() {
         .filter((r) => r.balance_due > 0.005);
     };
 
-    const receivablesAging = computeReceivablesAging(loadOpenReceivables(), '2026-11-29');
+    const receivablesAging = computeReceivablesAging(await loadOpenReceivables(), '2026-11-29');
 
     res.json({
       period,
-      companyName: getCompanySetting('company_name', 'SM Traders'),
-      companyState: getCompanySetting('company_state', 'Tamil Nadu'),
+      companyName: await getCompanySetting('company_name', 'SM Traders'),
+      companyState: await getCompanySetting('company_state', 'Tamil Nadu'),
       kpis: {
         periodSales,
         todaySales,
@@ -510,19 +590,19 @@ export function createCoreRouter() {
       activeProductionList,
       receivablesAging,
     });
-  });
+  }));
 
   // --- RECEIVABLES AGING REPORT ---
-  router.get('/reports/aging', authMiddleware, (req, res) => {
+  router.get('/reports/aging', authMiddleware, wrap(async (req, res) => {
     const rawAsOf = typeof req.query.as_of === 'string' ? req.query.as_of.trim() : '';
     const asOfDate = /^\d{4}-\d{2}-\d{2}$/.test(rawAsOf) ? rawAsOf : '2026-11-29';
-    const rows = db
-      .prepare(
+    const rows = await db.prepare(
         `SELECT si.id, si.invoice_number, si.party_id, p.name as party_name,
                 si.invoice_date, si.due_date, si.grand_total, si.status,
-                COALESCE((SELECT SUM(ra.allocated_amount) FROM receipt_allocations ra WHERE ra.invoice_id = si.id), 0) as paid_amount
+                COALESCE(ra.paid_amount, 0) as paid_amount
          FROM sales_invoices si
          JOIN parties p ON p.id = si.party_id
+         LEFT JOIN (SELECT invoice_id, SUM(allocated_amount) as paid_amount FROM receipt_allocations GROUP BY invoice_id) ra ON ra.invoice_id = si.id
          WHERE si.status = 'Posted'`
       )
       .all() as Array<{
@@ -551,10 +631,10 @@ export function createCoreRouter() {
       .filter((r) => r.balance_due > 0.005);
 
     res.json(computeReceivablesAging(openReceivables, asOfDate));
-  });
+  }));
 
   // --- GLOBAL LIVE RECORD SEARCH (Ctrl+K) ---
-  router.get('/search', authMiddleware, (req, res) => {
+  router.get('/search', authMiddleware, wrap(async (req, res) => {
     const { query, likePattern } = sanitizeSearchQuery(String(req.query.q || ''));
     if (query.length < 2) {
       res.json({ query, hits: [] });
@@ -563,12 +643,11 @@ export function createCoreRouter() {
 
     const hits: GlobalSearchHit[] = [];
 
-    const invoices = db
-      .prepare(
+    const invoices = await db.prepare(
         `SELECT si.id, si.invoice_number, si.invoice_date, si.grand_total, si.payment_status, p.name as party_name
          FROM sales_invoices si
          JOIN parties p ON p.id = si.party_id
-         WHERE si.invoice_number LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\'
+         WHERE si.invoice_number ILIKE ? OR p.name ILIKE ?
          ORDER BY si.invoice_date DESC, si.id DESC
          LIMIT 5`
       )
@@ -594,16 +673,15 @@ export function createCoreRouter() {
       });
     }
 
-    const parties = db
-      .prepare(
+    const parties = await db.prepare(
         `SELECT id, party_code, name, party_type, city, mobile
          FROM parties
          WHERE is_active = 1 AND (
-           name LIKE ? ESCAPE '\\'
-           OR party_code LIKE ? ESCAPE '\\'
-           OR mobile LIKE ? ESCAPE '\\'
-           OR gstin LIKE ? ESCAPE '\\'
-           OR city LIKE ? ESCAPE '\\'
+           name ILIKE ?
+           OR party_code ILIKE ?
+           OR mobile ILIKE ?
+           OR gstin ILIKE ?
+           OR city ILIKE ?
          )
          ORDER BY name ASC
          LIMIT 5`
@@ -629,15 +707,14 @@ export function createCoreRouter() {
       });
     }
 
-    const products = db
-      .prepare(
+    const products = await db.prepare(
         `SELECT pr.id, pr.product_code, pr.product_name, pr.product_type, pr.selling_price, u.name as unit_name
          FROM products pr
          JOIN units u ON u.id = pr.unit_id
          WHERE pr.is_active = 1 AND (
-           pr.product_code LIKE ? ESCAPE '\\'
-           OR pr.product_name LIKE ? ESCAPE '\\'
-           OR pr.hsn_code LIKE ? ESCAPE '\\'
+           pr.product_code ILIKE ?
+           OR pr.product_name ILIKE ?
+           OR pr.hsn_code ILIKE ?
          )
          ORDER BY pr.product_code ASC
          LIMIT 5`
@@ -663,14 +740,13 @@ export function createCoreRouter() {
       });
     }
 
-    const dispatches = db
-      .prepare(
+    const dispatches = await db.prepare(
         `SELECT d.id, d.dispatch_number, d.dispatch_date, d.status, d.vehicle_number, p.name as party_name
          FROM dispatches d
          JOIN parties p ON p.id = d.party_id
-         WHERE d.dispatch_number LIKE ? ESCAPE '\\'
-            OR d.vehicle_number LIKE ? ESCAPE '\\'
-            OR p.name LIKE ? ESCAPE '\\'
+         WHERE d.dispatch_number ILIKE ?
+            OR d.vehicle_number ILIKE ?
+            OR p.name ILIKE ?
          ORDER BY d.dispatch_date DESC, d.id DESC
          LIMIT 4`
       )
@@ -695,12 +771,11 @@ export function createCoreRouter() {
       });
     }
 
-    const pos = db
-      .prepare(
+    const pos = await db.prepare(
         `SELECT po.id, po.po_number, po.order_date, po.grand_total, po.status, p.name as party_name
          FROM purchase_orders po
          JOIN parties p ON p.id = po.party_id
-         WHERE po.po_number LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\'
+         WHERE po.po_number ILIKE ? OR p.name ILIKE ?
          ORDER BY po.order_date DESC, po.id DESC
          LIMIT 4`
       )
@@ -726,14 +801,13 @@ export function createCoreRouter() {
       });
     }
 
-    const bills = db
-      .prepare(
+    const bills = await db.prepare(
         `SELECT pb.id, pb.bill_number, pb.supplier_invoice_number, pb.bill_date, pb.grand_total, pb.payment_status, p.name as party_name
          FROM purchase_bills pb
          JOIN parties p ON p.id = pb.party_id
-         WHERE pb.bill_number LIKE ? ESCAPE '\\'
-            OR pb.supplier_invoice_number LIKE ? ESCAPE '\\'
-            OR p.name LIKE ? ESCAPE '\\'
+         WHERE pb.bill_number ILIKE ?
+            OR pb.supplier_invoice_number ILIKE ?
+            OR p.name ILIKE ?
          ORDER BY pb.bill_date DESC, pb.id DESC
          LIMIT 4`
       )
@@ -761,24 +835,24 @@ export function createCoreRouter() {
     }
 
     res.json({ query, hits });
-  });
+  }));
 
   // --- MASTERS: LOOKUPS ---
-  router.get('/lookups', authMiddleware, (_req, res) => {
-    const commRaw = getCompanySetting('communication_types', '["Telephone","Grievance","Complaint","Email"]');
+  router.get('/lookups', authMiddleware, wrap(async (_req, res) => {
+    const commRaw = await getCompanySetting('communication_types', '["Telephone","Grievance","Complaint","Email"]');
     res.json({
-      categories: db.prepare('SELECT * FROM product_categories ORDER BY name').all(),
-      units: db.prepare('SELECT * FROM units ORDER BY name').all(),
-      tax_rates: db.prepare('SELECT * FROM tax_rates ORDER BY rate').all(),
-      warehouses: db.prepare('SELECT * FROM warehouses ORDER BY id').all(),
-      transporters: db.prepare('SELECT * FROM transporters ORDER BY name').all(),
-      payment_modes: db.prepare('SELECT * FROM payment_modes ORDER BY id').all(),
-      expense_categories: db.prepare('SELECT * FROM expense_categories ORDER BY name').all(),
+      categories: await db.prepare('SELECT * FROM product_categories ORDER BY name').all(),
+      units: await db.prepare('SELECT * FROM units ORDER BY name').all(),
+      tax_rates: await db.prepare('SELECT * FROM tax_rates ORDER BY rate').all(),
+      warehouses: await db.prepare('SELECT * FROM warehouses ORDER BY id').all(),
+      transporters: await db.prepare('SELECT * FROM transporters ORDER BY name').all(),
+      payment_modes: await db.prepare('SELECT * FROM payment_modes ORDER BY id').all(),
+      expense_categories: await db.prepare('SELECT * FROM expense_categories ORDER BY name').all(),
       communication_types: JSON.parse(commRaw),
     });
-  });
+  }));
 
-  router.post('/lookups/:type', authMiddleware, requirePerm('masters.write'), (req: AuthedRequest, res) => {
+  router.post('/lookups/:type', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
     const spec = LOOKUP_ALLOWLIST[req.params.type];
     if (!spec) {
       res.status(400).json({ error: 'Unsupported master lookup type' });
@@ -793,19 +867,19 @@ export function createCoreRouter() {
       const cols = spec.fields;
       const vals = cols.map((f) => (f === 'rate' ? Number(payload[f] ?? 0) : String(payload[f] ?? '').trim()));
       const placeholders = cols.map(() => '?').join(', ');
-      const r = db.prepare(`INSERT INTO ${spec.table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
-      recordAudit(req.authUser!.name, 'CREATE', 'Masters', `${req.params.type}#${r.lastInsertRowid}`, `Added ${payload.name}`);
+      const r = await db.prepare(`INSERT INTO ${spec.table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
+      await recordAudit(req.authUser!.name, 'CREATE', 'Masters', `${req.params.type}#${r.lastInsertRowid}`, `Added ${payload.name}`);
       res.status(201).json({ id: Number(r.lastInsertRowid) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
   // --- MASTERS: PARTIES ---
-  router.get('/parties', authMiddleware, (req, res) => {
+  router.get('/parties', authMiddleware, wrap(async (req, res) => {
     const search = String(req.query.q || '').trim().toLowerCase();
     const type = String(req.query.type || '');
-    const rows = db.prepare('SELECT * FROM parties ORDER BY name ASC').all() as Array<Record<string, unknown>>;
+    const rows = await db.prepare('SELECT * FROM parties ORDER BY name ASC').all() as Array<Record<string, unknown>>;
     const enriched = rows
       .filter((p) => {
         if (type && type !== 'All' && p.party_type !== type && p.party_type !== 'Both') return false;
@@ -817,48 +891,64 @@ export function createCoreRouter() {
           String(p.gstin).toLowerCase().includes(search)
         );
       })
-      .map((p) => {
-        const bal = computePartyBalances(Number(p.id));
+      .map(async (p) => {
+        const bal = await computePartyBalances(Number(p.id));
         return {
           ...p,
           outstanding_receivable: bal.receivable,
           outstanding_payable: bal.payable,
         };
       });
-    res.json(enriched);
-  });
+    res.json(await Promise.all(enriched));
+  }));
 
-  router.post('/parties', authMiddleware, requirePerm('masters.write'), (req: AuthedRequest, res) => {
+  router.post('/parties', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
     const b = req.body as Record<string, unknown>;
-    if (!b.name || !b.party_code || !b.party_type) {
-      res.status(400).json({ error: 'Party Code, Name, and Party Type are required' });
+    if (!b.name || !b.party_type) {
+      res.status(400).json({ error: 'Name and Party Type are required' });
       return;
     }
     const now = new Date().toISOString();
     try {
-      const tx = db.transaction(() => {
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        let partyCode = String(b.party_code || '').trim().toUpperCase();
+        if (!partyCode) {
+          const prefix = String(b.party_type) === 'Supplier' ? 'SUPP-' : 'CUST-';
+          const countRow = (await db.prepare('SELECT COUNT(*) as c FROM parties').get()) as { c: number };
+          partyCode = `${prefix}${String(Number(countRow.c) + 1).padStart(4, '0')}`;
+        }
+        const billAddr = String(b.address || '').trim();
+        const sameAsBill = b.shipping_same_as_billing === undefined ? 1 : b.shipping_same_as_billing ? 1 : 0;
+        const shipAddr = sameAsBill ? billAddr : String(b.shipping_address || '').trim();
+        const r = await db.prepare(
             `INSERT INTO parties (
               party_code, name, party_type, contact_person, mobile, alternate_mobile, email,
-              address, shipping_address, city, state, pincode, gstin,
+              address, address_line2, landmark, shipping_address, shipping_same_as_billing,
+              city, state, pincode, gstin, legal_name, gst_type, tax_preference, region_code,
               opening_balance, balance_type, credit_limit, credit_days, is_active, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
           )
           .run(
-            String(b.party_code).trim().toUpperCase(),
+            partyCode,
             String(b.name).trim(),
             String(b.party_type),
             String(b.contact_person || '').trim(),
             String(b.mobile || '').trim(),
             String(b.alternate_mobile || '').trim(),
             String(b.email || '').trim(),
-            String(b.address || '').trim(),
-            String(b.shipping_address || b.address || '').trim(),
+            billAddr,
+            String(b.address_line2 || '').trim(),
+            String(b.landmark || '').trim(),
+            shipAddr,
+            sameAsBill,
             String(b.city || '').trim(),
             String(b.state || 'Tamil Nadu').trim(),
             String(b.pincode || '').trim(),
             String(b.gstin || '').trim().toUpperCase(),
+            String(b.legal_name || '').trim(),
+            String(b.gst_type || 'Registered').trim(),
+            String(b.tax_preference || 'Taxable').trim(),
+            String(b.region_code || '').trim().toUpperCase(),
             Number(b.opening_balance || 0),
             String(b.balance_type || (b.party_type === 'Supplier' ? 'Payable' : 'Receivable')),
             Number(b.credit_limit || 0),
@@ -870,13 +960,13 @@ export function createCoreRouter() {
         const openBal = Number(b.opening_balance || 0);
         if (openBal > 0) {
           const balType = String(b.balance_type || (b.party_type === 'Supplier' ? 'Payable' : 'Receivable'));
-          const arAcc = getAccountIdByCode('1100');
-          const apAcc = getAccountIdByCode('2000');
-          const obeAcc = getAccountIdByCode('3100');
-          postBalancedJournal({
+          const arAcc = await getAccountIdByCode('1100');
+          const apAcc = await getAccountIdByCode('2000');
+          const obeAcc = await getAccountIdByCode('3100');
+          await postBalancedJournal({
             voucher_type: 'Opening',
             entry_date: '2026-11-29',
-            reference_number: String(b.party_code).trim().toUpperCase(),
+            reference_number: partyCode,
             narration: `Opening balance for party ${String(b.name).trim()}`,
             created_by: req.authUser!.name,
             lines:
@@ -891,27 +981,31 @@ export function createCoreRouter() {
                   ],
           });
         }
-        recordAudit(req.authUser!.name, 'CREATE', 'Parties', String(b.party_code), `Created party ${b.name}`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Parties', partyCode, `Created party ${b.name}`);
         return partyId;
       });
-      const id = tx();
+      const id = await tx();
       res.status(201).json({ id });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.put('/parties/:id', authMiddleware, requirePerm('masters.write'), (req: AuthedRequest, res) => {
+  router.put('/parties/:id', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const b = req.body as Record<string, unknown>;
     if (!b.name) {
       res.status(400).json({ error: 'Party name is required' });
       return;
     }
-    db.prepare(
+    const billAddr = String(b.address || '').trim();
+    const sameAsBill = b.shipping_same_as_billing === undefined ? 1 : b.shipping_same_as_billing ? 1 : 0;
+    const shipAddr = sameAsBill ? billAddr : String(b.shipping_address || '').trim();
+    await db.prepare(
       `UPDATE parties SET
         name = ?, party_type = ?, contact_person = ?, mobile = ?, alternate_mobile = ?, email = ?,
-        address = ?, shipping_address = ?, city = ?, state = ?, pincode = ?, gstin = ?,
+        address = ?, address_line2 = ?, landmark = ?, shipping_address = ?, shipping_same_as_billing = ?,
+        city = ?, state = ?, pincode = ?, gstin = ?, legal_name = ?, gst_type = ?, tax_preference = ?, region_code = ?,
         credit_limit = ?, credit_days = ?, is_active = ?, updated_at = ?
        WHERE id = ?`
     ).run(
@@ -921,34 +1015,45 @@ export function createCoreRouter() {
       String(b.mobile || '').trim(),
       String(b.alternate_mobile || '').trim(),
       String(b.email || '').trim(),
-      String(b.address || '').trim(),
-      String(b.shipping_address || b.address || '').trim(),
+      billAddr,
+      String(b.address_line2 || '').trim(),
+      String(b.landmark || '').trim(),
+      shipAddr,
+      sameAsBill,
       String(b.city || '').trim(),
       String(b.state || 'Tamil Nadu').trim(),
       String(b.pincode || '').trim(),
       String(b.gstin || '').trim().toUpperCase(),
+      String(b.legal_name || '').trim(),
+      String(b.gst_type || 'Registered').trim(),
+      String(b.tax_preference || 'Taxable').trim(),
+      String(b.region_code || '').trim().toUpperCase(),
       Number(b.credit_limit || 0),
       Number(b.credit_days || 30),
       b.is_active === undefined ? 1 : Number(b.is_active),
       new Date().toISOString(),
       id
     );
-    recordAudit(req.authUser!.name, 'UPDATE', 'Parties', `PARTY#${id}`, `Updated party ${b.name}`);
+    await recordAudit(req.authUser!.name, 'UPDATE', 'Parties', `PARTY#${id}`, `Updated party ${b.name}`);
     res.json({ ok: true });
-  });
+  }));
 
   // --- MASTERS: PRODUCTS ---
-  router.get('/products', authMiddleware, (req, res) => {
+  router.get('/products', authMiddleware, wrap(async (req, res) => {
     const search = String(req.query.q || '').trim().toLowerCase();
     const productType = String(req.query.product_type || '');
-    const rows = db
-      .prepare(
+    const rows = await db.prepare(
         `SELECT p.*, pc.name as category_name, u.name as unit_name,
-                COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.product_id = p.id), 0) as current_stock,
-                COALESCE((SELECT SUM(sb.reserved_quantity) FROM stock_balances sb WHERE sb.product_id = p.id), 0) as reserved_stock
+                COALESCE(sb_agg.current_stock, 0) as current_stock,
+                COALESCE(sb_agg.reserved_stock, 0) as reserved_stock
          FROM products p
          JOIN product_categories pc ON pc.id = p.category_id
          JOIN units u ON u.id = p.unit_id
+         LEFT JOIN (
+           SELECT product_id, SUM(quantity) as current_stock, SUM(reserved_quantity) as reserved_stock
+           FROM stock_balances
+           GROUP BY product_id
+         ) sb_agg ON sb_agg.product_id = p.id
          ORDER BY p.product_code ASC`
       )
       .all() as Array<Record<string, unknown>>;
@@ -963,9 +1068,9 @@ export function createCoreRouter() {
       );
     });
     res.json(filtered);
-  });
+  }));
 
-  router.post('/products', authMiddleware, requirePerm('masters.write'), (req: AuthedRequest, res) => {
+  router.post('/products', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
     const b = req.body as Record<string, unknown>;
     if (!b.product_code || !b.product_name || !b.category_id || !b.unit_id || !b.product_type) {
       res.status(400).json({ error: 'Product Code, Name, Category, Unit, and Type are required' });
@@ -973,13 +1078,14 @@ export function createCoreRouter() {
     }
     const now = new Date().toISOString();
     try {
-      const tx = db.transaction(() => {
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const taxPref = String(b.tax_preference || 'Taxable').trim();
+        const gstRate = taxPref === 'Exempt' ? 0 : Number(b.gst_rate ?? 5);
+        const r = await db.prepare(
             `INSERT INTO products (
               product_code, product_name, category_id, unit_id, product_type, hsn_code,
-              purchase_price, selling_price, mrp, gst_rate, reorder_level, is_active, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+              purchase_price, selling_price, mrp, gst_rate, tax_preference, reorder_level, is_active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
           )
           .run(
             String(b.product_code).trim().toUpperCase(),
@@ -991,7 +1097,8 @@ export function createCoreRouter() {
             Number(b.purchase_price || 0),
             Number(b.selling_price || 0),
             Number(b.mrp || b.selling_price || 0),
-            Number(b.gst_rate ?? 18),
+            gstRate,
+            taxPref,
             Number(b.reorder_level ?? 10),
             now,
             now
@@ -1000,7 +1107,7 @@ export function createCoreRouter() {
         const openingStock = Number(b.opening_stock || 0);
         const warehouseId = Number(b.warehouse_id || 1);
         if (openingStock > 0) {
-          postStockMovement({
+          await postStockMovement({
             product_id: prodId,
             warehouse_id: warehouseId,
             transaction_type: 'Opening Stock',
@@ -1013,19 +1120,19 @@ export function createCoreRouter() {
             created_by: req.authUser!.name,
           });
         }
-        recordAudit(req.authUser!.name, 'CREATE', 'Products', String(b.product_code), `Created product ${b.product_name}`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Products', String(b.product_code), `Created product ${b.product_name}`);
         return prodId;
       });
-      res.status(201).json({ id: tx() });
+      res.status(201).json({ id: await tx() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.put('/products/:id', authMiddleware, requirePerm('masters.write'), (req: AuthedRequest, res) => {
+  router.put('/products/:id', authMiddleware, requirePerm('masters.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const b = req.body as Record<string, unknown>;
-    const existing = db.prepare('SELECT purchase_price, selling_price, product_code FROM products WHERE id = ?').get(id) as
+    const existing = await db.prepare('SELECT purchase_price, selling_price, product_code FROM products WHERE id = ?').get(id) as
       | { purchase_price: number; selling_price: number; product_code: string }
       | undefined;
     if (!existing) {
@@ -1035,11 +1142,13 @@ export function createCoreRouter() {
     const newPurchase = Number(b.purchase_price ?? existing.purchase_price);
     const newSelling = Number(b.selling_price ?? existing.selling_price);
 
-    const tx = db.transaction(() => {
-      db.prepare(
+    const tx = db.transaction(async () => {
+      const taxPref = String(b.tax_preference || 'Taxable').trim();
+      const gstRate = taxPref === 'Exempt' ? 0 : Number(b.gst_rate ?? 5);
+      await db.prepare(
         `UPDATE products SET
           product_name = ?, category_id = ?, unit_id = ?, product_type = ?, hsn_code = ?,
-          purchase_price = ?, selling_price = ?, mrp = ?, gst_rate = ?, reorder_level = ?, updated_at = ?
+          purchase_price = ?, selling_price = ?, mrp = ?, gst_rate = ?, tax_preference = ?, reorder_level = ?, updated_at = ?
          WHERE id = ?`
       ).run(
         String(b.product_name).trim(),
@@ -1050,27 +1159,27 @@ export function createCoreRouter() {
         newPurchase,
         newSelling,
         Number(b.mrp ?? newSelling),
-        Number(b.gst_rate ?? 18),
+        gstRate,
+        taxPref,
         Number(b.reorder_level ?? 10),
         new Date().toISOString(),
         id
       );
       if (newPurchase !== existing.purchase_price || newSelling !== existing.selling_price) {
-        db.prepare(
+        await db.prepare(
           `INSERT INTO product_price_history (product_id, old_purchase_price, new_purchase_price, old_selling_price, new_selling_price, changed_by, changed_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(id, existing.purchase_price, newPurchase, existing.selling_price, newSelling, req.authUser!.name, new Date().toISOString());
       }
-      recordAudit(req.authUser!.name, 'UPDATE', 'Products', existing.product_code, `Updated product pricing/details`);
+      await recordAudit(req.authUser!.name, 'UPDATE', 'Products', existing.product_code, `Updated product pricing/details`);
     });
-    tx();
+    await tx();
     res.json({ ok: true });
-  });
+  }));
 
   // --- SALES ORDERS ---
-  router.get('/sales-orders', authMiddleware, (_req, res) => {
-    const orders = db
-      .prepare(
+  router.get('/sales-orders', authMiddleware, wrap(async (_req, res) => {
+    const orders = await db.prepare(
         `SELECT so.*, p.name as party_name, p.state as party_state
          FROM sales_orders so
          JOIN parties p ON p.id = so.party_id
@@ -1084,16 +1193,18 @@ export function createCoreRouter() {
        JOIN units u ON u.id = pr.unit_id
        WHERE soi.sales_order_id = ?`
     );
-    res.json(orders.map((o) => ({ ...o, items: itemStmt.all(o.id) })));
-  });
+    res.json(await Promise.all(orders.map(async (o) => ({ ...o, items: await itemStmt.all(o.id) }))));
+  }));
 
-  router.post('/sales-orders', authMiddleware, requirePerm('sales.write'), (req: AuthedRequest, res) => {
-    const { party_id, order_date, expected_delivery_date, billing_address, delivery_address, notes, items } = req.body as {
+  router.post('/sales-orders', authMiddleware, requirePerm('sales.write'), wrap(async (req: AuthedRequest, res) => {
+    const { party_id, order_date, expected_delivery_date, billing_address, delivery_address, shipping_address, shipping_same_as_billing, notes, items } = req.body as {
       party_id: number;
       order_date: string;
       expected_delivery_date: string;
       billing_address?: string;
       delivery_address?: string;
+      shipping_address?: string;
+      shipping_same_as_billing?: boolean | number;
       notes?: string;
       items: Array<{ product_id: number; quantity: number; unit_price: number; discount: number; tax_rate: number }>;
     };
@@ -1101,34 +1212,39 @@ export function createCoreRouter() {
       res.status(400).json({ error: 'Customer and at least one product line are required' });
       return;
     }
-    const party = db.prepare('SELECT id, name, state, address, shipping_address FROM parties WHERE id = ?').get(party_id) as
+    const party = await db.prepare('SELECT id, name, state, address, shipping_address FROM parties WHERE id = ?').get(party_id) as
       | { id: number; name: string; state: string; address: string; shipping_address: string }
       | undefined;
     if (!party) {
       res.status(404).json({ error: 'Customer not found' });
       return;
     }
-    const companyState = getCompanySetting('company_state', 'Tamil Nadu');
+    const companyState = await getCompanySetting('company_state', 'Tamil Nadu');
     const isInterState = party.state.toLowerCase() !== companyState.toLowerCase();
 
     try {
       const totals = computeDocumentTotals(items, isInterState);
-      const tx = db.transaction(() => {
-        const orderNo = nextDocNumber('SALES_ORDER');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const orderNo = await nextDocNumber('SALES_ORDER');
+        const billAddr = (billing_address ?? party.address ?? '').trim();
+        const sameAsBill = shipping_same_as_billing === undefined ? 1 : shipping_same_as_billing ? 1 : 0;
+        const delivAddr = sameAsBill
+          ? billAddr
+          : (shipping_address ?? delivery_address ?? party.shipping_address ?? billAddr).trim();
+        const r = await db.prepare(
             `INSERT INTO sales_orders (
-              order_number, party_id, order_date, expected_delivery_date, billing_address, delivery_address,
+              order_number, party_id, order_date, expected_delivery_date, billing_address, delivery_address, shipping_same_as_billing,
               subtotal, discount, tax_amount, grand_total, status, notes, created_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, ?, ?)`
           )
           .run(
             orderNo,
             party.id,
             order_date || '2026-11-29',
             expected_delivery_date || '2026-12-06',
-            billing_address || party.address,
-            delivery_address || party.shipping_address || party.address,
+            billAddr,
+            delivAddr,
+            sameAsBill,
             totals.subtotal,
             totals.discount,
             totals.taxAmount,
@@ -1144,18 +1260,18 @@ export function createCoreRouter() {
         );
         for (const l of items) {
           const calc = computeLineTotals(l);
-          insItem.run(orderId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
+          await insItem.run(orderId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
         }
-        recordAudit(req.authUser!.name, 'CREATE', 'Sales Orders', orderNo, `Created sales order for ${party.name} (₹${totals.grandTotal})`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Sales Orders', orderNo, `Created sales order for ${party.name} (₹${totals.grandTotal})`);
         return { id: orderId, order_number: orderNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.patch('/sales-orders/:id/status', authMiddleware, requirePerm('sales.write'), (req: AuthedRequest, res) => {
+  router.patch('/sales-orders/:id/status', authMiddleware, requirePerm('sales.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const { status } = req.body as { status: string };
     const allowed = ['Draft', 'Approved', 'Closed', 'Cancelled'];
@@ -1163,24 +1279,27 @@ export function createCoreRouter() {
       res.status(400).json({ error: 'Invalid status' });
       return;
     }
-    db.prepare('UPDATE sales_orders SET status = ? WHERE id = ?').run(status, id);
-    recordAudit(req.authUser!.name, 'STATUS', 'Sales Orders', `SO#${id}`, `Status updated to ${status}`);
+    await db.prepare('UPDATE sales_orders SET status = ? WHERE id = ?').run(status, id);
+    await recordAudit(req.authUser!.name, 'STATUS', 'Sales Orders', `SO#${id}`, `Status updated to ${status}`);
     res.json({ ok: true });
-  });
+  }));
 
   // --- SALES INVOICES (CRITICAL RULE: NEVER DEDUCTS STOCK!) ---
-  router.get('/sales-invoices', authMiddleware, (_req, res) => {
-    res.json(buildInvoiceList());
-  });
+  router.get('/sales-invoices', authMiddleware, wrap(async (_req, res) => {
+    res.json(await buildInvoiceList());
+  }));
 
-  router.post('/sales-invoices', authMiddleware, requirePerm('sales.write'), (req: AuthedRequest, res) => {
-    const { party_id, sales_order_id, invoice_date, due_date, billing_address, shipping_address, notes, items } = req.body as {
+  router.post('/sales-invoices', authMiddleware, requirePerm('sales.write'), wrap(async (req: AuthedRequest, res) => {
+    const { party_id, sales_order_id, invoice_type, place_of_supply, invoice_date, due_date, billing_address, shipping_address, shipping_same_as_billing, notes, items } = req.body as {
       party_id: number;
       sales_order_id?: number | null;
+      invoice_type?: 'GST_TAX_INVOICE' | 'CASH_BILL';
+      place_of_supply?: string;
       invoice_date: string;
       due_date: string;
       billing_address?: string;
       shipping_address?: string;
+      shipping_same_as_billing?: boolean | number;
       notes?: string;
       items: Array<{
         sales_order_item_id?: number | null;
@@ -1197,7 +1316,7 @@ export function createCoreRouter() {
       return;
     }
 
-    const party = db.prepare('SELECT id, name, state, address, shipping_address FROM parties WHERE id = ?').get(party_id) as
+    const party = await db.prepare('SELECT id, name, state, address, shipping_address FROM parties WHERE id = ?').get(party_id) as
       | { id: number; name: string; state: string; address: string; shipping_address: string }
       | undefined;
     if (!party) {
@@ -1208,7 +1327,7 @@ export function createCoreRouter() {
     // Price override permission enforcement
     if (!hasPermission(req.authUser!.role, 'sales.override_price')) {
       for (const l of items) {
-        const prod = db.prepare('SELECT selling_price, product_name FROM products WHERE id = ?').get(l.product_id) as
+        const prod = await db.prepare('SELECT selling_price, product_name FROM products WHERE id = ?').get(l.product_id) as
           | { selling_price: number; product_name: string }
           | undefined;
         if (prod && Math.abs(l.unit_price - prod.selling_price) > 0.01 && !l.sales_order_item_id) {
@@ -1220,17 +1339,16 @@ export function createCoreRouter() {
       }
     }
 
-    const companyState = getCompanySetting('company_state', 'Tamil Nadu');
+    const companyState = await getCompanySetting('company_state', 'Tamil Nadu');
     const isInterState = party.state.toLowerCase() !== companyState.toLowerCase();
 
     try {
       const totals = computeDocumentTotals(items, isInterState);
-      const tx = db.transaction(() => {
+      const tx = db.transaction(async () => {
         // Validate against Sales Order remaining quantities if linked
         for (const l of items) {
           if (l.sales_order_item_id) {
-            const soi = db
-              .prepare('SELECT ordered_quantity, invoiced_quantity FROM sales_order_items WHERE id = ?')
+            const soi = await db.prepare('SELECT ordered_quantity, invoiced_quantity FROM sales_order_items WHERE id = ?')
               .get(l.sales_order_item_id) as { ordered_quantity: number; invoiced_quantity: number } | undefined;
             if (!soi) throw new Error('Linked sales order item not found');
             const v = validateInvoiceAgainstOrder(soi.ordered_quantity, soi.invoiced_quantity, l.quantity);
@@ -1238,23 +1356,32 @@ export function createCoreRouter() {
           }
         }
 
-        const invNo = nextDocNumber('SALES_INVOICE');
-        const invRes = db
-          .prepare(
+        const invType = invoice_type === 'CASH_BILL' ? 'CASH_BILL' : 'GST_TAX_INVOICE';
+        const invNo = await nextDocNumber(invType === 'CASH_BILL' ? 'CASH_BILL' : 'SALES_INVOICE');
+        const pos = place_of_supply || `${party.state} (${party.state.toLowerCase() === 'tamil nadu' ? '33' : '29'})`;
+        const billAddr = (billing_address ?? party.address ?? '').trim();
+        const sameAsBill = shipping_same_as_billing === undefined ? 1 : shipping_same_as_billing ? 1 : 0;
+        const shipAddr = sameAsBill
+          ? billAddr
+          : (shipping_address ?? party.shipping_address ?? billAddr).trim();
+        const invRes = await db.prepare(
             `INSERT INTO sales_invoices (
-              invoice_number, party_id, sales_order_id, invoice_date, due_date,
-              billing_address, shipping_address, subtotal, discount, taxable_amount,
+              invoice_number, invoice_type, party_id, sales_order_id, invoice_date, due_date, place_of_supply,
+              billing_address, shipping_address, shipping_same_as_billing, subtotal, discount, taxable_amount,
               cgst, sgst, igst, round_off, grand_total, payment_status, dispatch_status, status, notes, created_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Unpaid', 'Pending', 'Posted', ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Unpaid', 'Pending', 'Posted', ?, ?, ?)`
           )
           .run(
             invNo,
+            invType,
             party.id,
             sales_order_id || null,
             invoice_date || '2026-11-29',
             due_date || '2026-12-29',
-            billing_address || party.address,
-            shipping_address || party.shipping_address || party.address,
+            pos,
+            billAddr,
+            shipAddr,
+            sameAsBill,
             totals.subtotal,
             totals.discount,
             totals.taxableAmount,
@@ -1277,7 +1404,7 @@ export function createCoreRouter() {
         );
         for (const l of items) {
           const calc = computeLineTotals(l);
-          insItem.run(
+          await insItem.run(
             invoiceId,
             l.sales_order_item_id || null,
             l.product_id,
@@ -1289,7 +1416,7 @@ export function createCoreRouter() {
             calc.total
           );
           if (l.sales_order_item_id) {
-            db.prepare('UPDATE sales_order_items SET invoiced_quantity = invoiced_quantity + ? WHERE id = ?').run(
+            await db.prepare('UPDATE sales_order_items SET invoiced_quantity = invoiced_quantity + ? WHERE id = ?').run(
               l.quantity,
               l.sales_order_item_id
             );
@@ -1298,20 +1425,19 @@ export function createCoreRouter() {
 
         // Update linked sales order status
         if (sales_order_id) {
-          const soItems = db
-            .prepare('SELECT ordered_quantity, invoiced_quantity FROM sales_order_items WHERE sales_order_id = ?')
+          const soItems = await db.prepare('SELECT ordered_quantity, invoiced_quantity FROM sales_order_items WHERE sales_order_id = ?')
             .all(sales_order_id) as Array<{ ordered_quantity: number; invoiced_quantity: number }>;
           const allDone = soItems.every((x) => x.invoiced_quantity + 0.0001 >= x.ordered_quantity);
-          db.prepare('UPDATE sales_orders SET status = ? WHERE id = ?').run(
+          await db.prepare('UPDATE sales_orders SET status = ? WHERE id = ?').run(
             allDone ? 'Invoiced' : 'Partially Invoiced',
             sales_order_id
           );
         }
 
         // Post double-entry accounting (Receivable Dr / Sales & Output GST Cr). Notice: NO stock deduction here!
-        const arAcc = getAccountIdByCode('1100');
-        const salesAcc = getAccountIdByCode('4000');
-        const gstAcc = getAccountIdByCode('2100');
+        const arAcc = await getAccountIdByCode('1100');
+        const salesAcc = await getAccountIdByCode('4000');
+        const gstAcc = await getAccountIdByCode('2100');
         const salesCredit = fromPaise(toPaise(totals.taxableAmount) + toPaise(totals.roundOff));
         const jLines = [
           { account_id: arAcc, party_id: party.id, debit: totals.grandTotal, credit: 0, description: `Receivable for ${invNo}` },
@@ -1325,7 +1451,7 @@ export function createCoreRouter() {
             description: isInterState ? `Output IGST ${invNo}` : `Output CGST+SGST ${invNo}`,
           });
         }
-        postBalancedJournal({
+        await postBalancedJournal({
           voucher_type: 'Sales',
           entry_date: invoice_date || '2026-11-29',
           reference_number: invNo,
@@ -1334,7 +1460,7 @@ export function createCoreRouter() {
           lines: jLines,
         });
 
-        recordAudit(
+        await recordAudit(
           req.authUser!.name,
           'CREATE',
           'Sales Invoices',
@@ -1343,32 +1469,31 @@ export function createCoreRouter() {
         );
         return { id: invoiceId, invoice_number: invNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.post('/sales-invoices/:id/cancel', authMiddleware, requirePerm('sales.cancel'), (req: AuthedRequest, res) => {
+  router.post('/sales-invoices/:id/cancel', authMiddleware, requirePerm('sales.cancel'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     try {
-      const tx = db.transaction(() => {
-        const inv = db.prepare('SELECT * FROM sales_invoices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+      const tx = db.transaction(async () => {
+        const inv = await db.prepare('SELECT * FROM sales_invoices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
         if (!inv) throw new Error('Invoice not found');
         if (inv.status === 'Cancelled') throw new Error('Invoice is already cancelled');
-        const disp = db
-          .prepare(`SELECT COUNT(*) as c FROM dispatches WHERE invoice_id = ? AND status != 'Cancelled'`)
+        const disp = await db.prepare(`SELECT COUNT(*) as c FROM dispatches WHERE invoice_id = ? AND status != 'Cancelled'`)
           .get(id) as { c: number };
         if (disp.c > 0) {
           throw new Error('Cannot cancel invoice with active dispatches. Cancel the dispatch first.');
         }
 
-        db.prepare(`UPDATE sales_invoices SET status = 'Cancelled' WHERE id = ?`).run(id);
+        await db.prepare(`UPDATE sales_invoices SET status = 'Cancelled' WHERE id = ?`).run(id);
 
         // Reverse accounting journal traceably
-        const arAcc = getAccountIdByCode('1100');
-        const salesAcc = getAccountIdByCode('4000');
-        const gstAcc = getAccountIdByCode('2100');
+        const arAcc = await getAccountIdByCode('1100');
+        const salesAcc = await getAccountIdByCode('4000');
+        const gstAcc = await getAccountIdByCode('2100');
         const taxAmt = fromPaise(toPaise(Number(inv.cgst)) + toPaise(Number(inv.sgst)) + toPaise(Number(inv.igst)));
         const salesRev = fromPaise(toPaise(Number(inv.taxable_amount)) + toPaise(Number(inv.round_off)));
         const revLines = [
@@ -1378,7 +1503,7 @@ export function createCoreRouter() {
         if (taxAmt > 0) {
           revLines.push({ account_id: gstAcc, debit: taxAmt, credit: 0, description: `Output GST reversal ${inv.invoice_number}` });
         }
-        postBalancedJournal({
+        await postBalancedJournal({
           voucher_type: 'Reversal',
           entry_date: '2026-11-29',
           reference_number: String(inv.invoice_number),
@@ -1386,25 +1511,121 @@ export function createCoreRouter() {
           created_by: req.authUser!.name,
           lines: revLines,
         });
-        recordAudit(req.authUser!.name, 'CANCEL', 'Sales Invoices', String(inv.invoice_number), 'Cancelled invoice with traceable reversal journal');
+        await recordAudit(req.authUser!.name, 'CANCEL', 'Sales Invoices', String(inv.invoice_number), 'Cancelled invoice with traceable reversal journal');
       });
-      tx();
+      await tx();
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
+
+  // --- SALES RETURNS ---
+  router.get('/sales-returns', authMiddleware, wrap(async (_req, res) => {
+    const returns = await db.prepare(
+        `SELECT sr.*, si.invoice_number, p.name as party_name, w.name as warehouse_name
+         FROM sales_returns sr
+         JOIN sales_invoices si ON si.id = sr.sales_invoice_id
+         JOIN parties p ON p.id = sr.party_id
+         JOIN warehouses w ON w.id = sr.warehouse_id
+         ORDER BY sr.return_date DESC, sr.id DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const itemStmt = db.prepare(
+      `SELECT sri.*, pr.product_code, pr.product_name
+       FROM sales_return_items sri
+       JOIN products pr ON pr.id = sri.product_id
+       WHERE sri.sales_return_id = ?`
+    );
+    res.json(await Promise.all(returns.map(async (r) => ({ ...r, items: await itemStmt.all(r.id) }))));
+  }));
+
+  router.post('/sales-returns', authMiddleware, requirePerm('sales.write'), wrap(async (req: AuthedRequest, res) => {
+    const { sales_invoice_id, warehouse_id, return_date, reason, items } = req.body as {
+      sales_invoice_id: number;
+      warehouse_id?: number;
+      return_date?: string;
+      reason?: string;
+      items: Array<{ product_id: number; quantity: number; unit_price: number; tax_rate?: number }>;
+    };
+    if (!sales_invoice_id || !Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: 'Sales invoice and at least one return line are required' });
+      return;
+    }
+    const inv = await db.prepare('SELECT id, invoice_number, party_id, status FROM sales_invoices WHERE id = ?')
+      .get(sales_invoice_id) as { id: number; invoice_number: string; party_id: number; status: string } | undefined;
+    if (!inv || inv.status !== 'Posted') {
+      res.status(404).json({ error: 'Posted sales invoice not found' });
+      return;
+    }
+    const whId = warehouse_id || 1;
+    const rDate = return_date || '2026-11-30';
+    try {
+      const tx = db.transaction(async () => {
+        const retNo = await nextDocNumber('SALES_RETURN');
+        let totalPaise = 0;
+        const computedLines = items.map((it) => {
+          const lineNet = toPaise(it.quantity * it.unit_price);
+          const taxPaise = Math.round(lineNet * ((it.tax_rate ?? 5) / 100));
+          const lineTotal = fromPaise(lineNet + taxPaise);
+          totalPaise += lineNet + taxPaise;
+          return { ...it, total: lineTotal };
+        });
+        const grandTotal = fromPaise(totalPaise);
+        const srRes = await db.prepare(
+            `INSERT INTO sales_returns (return_number, sales_invoice_id, party_id, warehouse_id, return_date, reason, total_amount, status, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'Posted', ?, ?)`
+          )
+          .run(retNo, inv.id, inv.party_id, whId, rDate, reason || 'Customer return', grandTotal, req.authUser!.name, new Date().toISOString());
+        const srId = Number(srRes.lastInsertRowid);
+        const insItem = db.prepare(
+          `INSERT INTO sales_return_items (sales_return_id, product_id, quantity, unit_price, tax_rate, total)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        );
+        for (const l of computedLines) {
+          await insItem.run(srId, l.product_id, l.quantity, l.unit_price, l.tax_rate ?? 5, l.total);
+          await postStockMovement({
+            product_id: l.product_id,
+            warehouse_id: whId,
+            transaction_type: 'Sales Return',
+            transaction_id: srId,
+            reference_number: retNo,
+            quantity_in: l.quantity,
+            quantity_out: 0,
+            remarks: `Return against ${inv.invoice_number}`,
+            created_by: req.authUser!.name,
+            movement_date: rDate,
+          });
+        }
+        await postBalancedJournal({
+          voucher_type: 'Credit Note',
+          entry_date: rDate,
+          reference_number: retNo,
+          narration: `Sales return ${retNo} against ${inv.invoice_number}`,
+          created_by: req.authUser!.name,
+          lines: [
+            { account_id: await getAccountIdByCode('4000'), debit: grandTotal, credit: 0, description: `Sales Return ${retNo}` },
+            { account_id: await getAccountIdByCode('1100'), party_id: inv.party_id, debit: 0, credit: grandTotal, description: `Credit Note ${retNo}` },
+          ],
+        });
+        await recordAudit(req.authUser!.name, 'CREATE', 'Sales Returns', retNo, `Posted sales return for ${inv.invoice_number} (${grandTotal})`);
+        return { id: srId, return_number: retNo, total_amount: grandTotal };
+      });
+      res.status(201).json(await tx());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  }));
 
   // --- SEPARATE DISPATCH MANAGEMENT ---
-  router.get('/dispatches/pending', authMiddleware, (_req, res) => {
+  router.get('/dispatches/pending', authMiddleware, wrap(async (_req, res) => {
     res.json(
-      buildInvoiceList(`WHERE si.status = 'Posted' AND si.dispatch_status IN ('Pending', 'Partially Dispatched')`)
+      await buildInvoiceList(`WHERE si.status = 'Posted' AND si.dispatch_status IN ('Pending', 'Partially Dispatched')`)
     );
-  });
+  }));
 
-  router.get('/dispatches', authMiddleware, (_req, res) => {
-    const rows = db
-      .prepare(
+  router.get('/dispatches', authMiddleware, wrap(async (_req, res) => {
+    const rows = await db.prepare(
         `SELECT d.*, si.invoice_number, p.name as party_name, t.name as transporter_name
          FROM dispatches d
          JOIN sales_invoices si ON si.id = d.invoice_id
@@ -1421,10 +1642,10 @@ export function createCoreRouter() {
        JOIN warehouses w ON w.id = di.warehouse_id
        WHERE di.dispatch_id = ?`
     );
-    res.json(rows.map((r) => ({ ...r, items: itemStmt.all(r.id) })));
-  });
+    res.json(await Promise.all(rows.map(async (r) => ({ ...r, items: await itemStmt.all(r.id) }))));
+  }));
 
-  router.post('/dispatches', authMiddleware, requirePerm('dispatch.write'), (req: AuthedRequest, res) => {
+  router.post('/dispatches', authMiddleware, requirePerm('dispatch.write'), wrap(async (req: AuthedRequest, res) => {
     const {
       invoice_id,
       dispatch_date,
@@ -1434,6 +1655,8 @@ export function createCoreRouter() {
       lr_number,
       eway_bill_number,
       delivery_address,
+      freight_type,
+      total_boxes,
       remarks,
       items,
     } = req.body as {
@@ -1445,6 +1668,8 @@ export function createCoreRouter() {
       lr_number?: string;
       eway_bill_number?: string;
       delivery_address?: string;
+      freight_type?: string;
+      total_boxes?: number;
       remarks?: string;
       items: Array<{ invoice_item_id: number; warehouse_id: number; quantity: number }>;
     };
@@ -1455,20 +1680,19 @@ export function createCoreRouter() {
     }
 
     try {
-      const tx = db.transaction(() => {
-        const inv = db.prepare('SELECT * FROM sales_invoices WHERE id = ?').get(invoice_id) as
+      const tx = db.transaction(async () => {
+        const inv = await db.prepare('SELECT * FROM sales_invoices WHERE id = ?').get(invoice_id) as
           | { id: number; invoice_number: string; party_id: number; shipping_address: string; status: string }
           | undefined;
         if (!inv) throw new Error('Invoice not found');
         if (inv.status !== 'Posted') throw new Error('Cannot dispatch against a cancelled invoice');
 
-        const dspNo = nextDocNumber('DISPATCH');
-        const dspRes = db
-          .prepare(
+        const dspNo = await nextDocNumber('DISPATCH');
+        const dspRes = await db.prepare(
             `INSERT INTO dispatches (
               dispatch_number, invoice_id, party_id, dispatch_date, transporter_id,
-              vehicle_number, driver_name, lr_number, eway_bill_number, delivery_address, status, remarks, created_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Dispatched', ?, ?, ?)`
+              vehicle_number, driver_name, lr_number, eway_bill_number, delivery_address, freight_type, total_boxes, status, remarks, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Dispatched', ?, ?, ?)`
           )
           .run(
             dspNo,
@@ -1481,6 +1705,8 @@ export function createCoreRouter() {
             String(lr_number || '').trim(),
             String(eway_bill_number || '').trim(),
             delivery_address || inv.shipping_address,
+            String(freight_type || 'To-Pay'),
+            Number(total_boxes || 0),
             remarks || '',
             req.authUser!.name,
             new Date().toISOString()
@@ -1490,28 +1716,27 @@ export function createCoreRouter() {
         for (const item of items) {
           const qty = Number(item.quantity);
           if (qty <= 0) continue;
-          const invItem = db
-            .prepare('SELECT id, product_id, quantity, dispatched_quantity FROM sales_invoice_items WHERE id = ? AND invoice_id = ?')
+          const invItem = await db.prepare('SELECT id, product_id, quantity, dispatched_quantity FROM sales_invoice_items WHERE id = ? AND invoice_id = ?')
             .get(item.invoice_item_id, inv.id) as
             | { id: number; product_id: number; quantity: number; dispatched_quantity: number }
             | undefined;
           if (!invItem) throw new Error('Invoice line item not found');
 
-          const available = getStockBalance(invItem.product_id, item.warehouse_id);
+          const available = await getStockBalance(invItem.product_id, item.warehouse_id);
           const check = validateDispatchQuantity(invItem.quantity, invItem.dispatched_quantity, qty, available);
           if (!check.valid) throw new Error(check.error);
 
-          db.prepare(
+          await db.prepare(
             `INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity)
              VALUES (?, ?, ?, ?, ?)`
           ).run(dispatchId, invItem.id, invItem.product_id, item.warehouse_id, qty);
 
-          db.prepare('UPDATE sales_invoice_items SET dispatched_quantity = dispatched_quantity + ? WHERE id = ?').run(
+          await db.prepare('UPDATE sales_invoice_items SET dispatched_quantity = dispatched_quantity + ? WHERE id = ?').run(
             qty,
             invItem.id
           );
 
-          postStockMovement({
+          await postStockMovement({
             product_id: invItem.product_id,
             warehouse_id: item.warehouse_id,
             transaction_type: 'Sales Dispatch',
@@ -1525,17 +1750,17 @@ export function createCoreRouter() {
           });
         }
 
-        refreshInvoiceDispatchStatus(inv.id);
-        recordAudit(req.authUser!.name, 'DISPATCH', 'Dispatch', dspNo, `Confirmed dispatch against ${inv.invoice_number} and deducted stock`);
+        await refreshInvoiceDispatchStatus(inv.id);
+        await recordAudit(req.authUser!.name, 'DISPATCH', 'Dispatch', dspNo, `Confirmed dispatch against ${inv.invoice_number} and deducted stock`);
         return { id: dispatchId, dispatch_number: dspNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.patch('/dispatches/:id/status', authMiddleware, requirePerm('dispatch.write'), (req: AuthedRequest, res) => {
+  router.patch('/dispatches/:id/status', authMiddleware, requirePerm('dispatch.write'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const { status } = req.body as { status: string };
     const allowed = ['Dispatched', 'In Transit', 'Delivered'];
@@ -1543,36 +1768,36 @@ export function createCoreRouter() {
       res.status(400).json({ error: 'Invalid delivery status' });
       return;
     }
-    db.prepare(`UPDATE dispatches SET status = ? WHERE id = ? AND status != 'Cancelled'`).run(status, id);
-    recordAudit(req.authUser!.name, 'STATUS', 'Dispatch', `DSP#${id}`, `Updated dispatch status to ${status}`);
+    await db.prepare(`UPDATE dispatches SET status = ? WHERE id = ? AND status != 'Cancelled'`).run(status, id);
+    await recordAudit(req.authUser!.name, 'STATUS', 'Dispatch', `DSP#${id}`, `Updated dispatch status to ${status}`);
     res.json({ ok: true });
-  });
+  }));
 
-  router.post('/dispatches/:id/cancel', authMiddleware, requirePerm('dispatch.cancel'), (req: AuthedRequest, res) => {
+  router.post('/dispatches/:id/cancel', authMiddleware, requirePerm('dispatch.cancel'), wrap(async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     try {
-      const tx = db.transaction(() => {
-        const dsp = db.prepare('SELECT * FROM dispatches WHERE id = ?').get(id) as
+      const tx = db.transaction(async () => {
+        const dsp = await db.prepare('SELECT * FROM dispatches WHERE id = ?').get(id) as
           | { id: number; dispatch_number: string; invoice_id: number; status: string }
           | undefined;
         if (!dsp) throw new Error('Dispatch record not found');
         if (dsp.status === 'Cancelled') throw new Error('Dispatch is already cancelled');
 
-        const items = db.prepare('SELECT * FROM dispatch_items WHERE dispatch_id = ?').all(id) as Array<{
+        const items = await db.prepare('SELECT * FROM dispatch_items WHERE dispatch_id = ?').all(id) as Array<{
           invoice_item_id: number;
           product_id: number;
           warehouse_id: number;
           quantity: number;
         }>;
 
-        db.prepare(`UPDATE dispatches SET status = 'Cancelled' WHERE id = ?`).run(id);
+        await db.prepare(`UPDATE dispatches SET status = 'Cancelled' WHERE id = ?`).run(id);
 
         for (const item of items) {
-          db.prepare('UPDATE sales_invoice_items SET dispatched_quantity = MAX(0, dispatched_quantity - ?) WHERE id = ?').run(
+          await db.prepare('UPDATE sales_invoice_items SET dispatched_quantity = GREATEST(0, dispatched_quantity - ?) WHERE id = ?').run(
             item.quantity,
             item.invoice_item_id
           );
-          postStockMovement({
+          await postStockMovement({
             product_id: item.product_id,
             warehouse_id: item.warehouse_id,
             transaction_type: 'Dispatch Reversal',
@@ -1586,20 +1811,19 @@ export function createCoreRouter() {
           });
         }
 
-        refreshInvoiceDispatchStatus(dsp.invoice_id);
-        recordAudit(req.authUser!.name, 'CANCEL', 'Dispatch', dsp.dispatch_number, 'Cancelled dispatch and posted traceable stock reversal');
+        await refreshInvoiceDispatchStatus(dsp.invoice_id);
+        await recordAudit(req.authUser!.name, 'CANCEL', 'Dispatch', dsp.dispatch_number, 'Cancelled dispatch and posted traceable stock reversal');
       });
-      tx();
+      await tx();
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
   // --- PURCHASE MANAGEMENT (PO -> GRN -> PURCHASE BILL -> RETURNS) ---
-  router.get('/purchase-orders', authMiddleware, (_req, res) => {
-    const orders = db
-      .prepare(
+  router.get('/purchase-orders', authMiddleware, wrap(async (_req, res) => {
+    const orders = await db.prepare(
         `SELECT po.*, p.name as party_name
          FROM purchase_orders po
          JOIN parties p ON p.id = po.party_id
@@ -1613,10 +1837,10 @@ export function createCoreRouter() {
        JOIN units u ON u.id = pr.unit_id
        WHERE poi.purchase_order_id = ?`
     );
-    res.json(orders.map((o) => ({ ...o, items: itemStmt.all(o.id) })));
-  });
+    res.json(await Promise.all(orders.map(async (o) => ({ ...o, items: await itemStmt.all(o.id) }))));
+  }));
 
-  router.post('/purchase-orders', authMiddleware, requirePerm('purchase.write'), (req: AuthedRequest, res) => {
+  router.post('/purchase-orders', authMiddleware, requirePerm('purchase.write'), wrap(async (req: AuthedRequest, res) => {
     const { party_id, order_date, expected_delivery_date, remarks, items } = req.body as {
       party_id: number;
       order_date: string;
@@ -1630,10 +1854,9 @@ export function createCoreRouter() {
     }
     try {
       const totals = computeDocumentTotals(items, false);
-      const tx = db.transaction(() => {
-        const poNo = nextDocNumber('PURCHASE_ORDER');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const poNo = await nextDocNumber('PURCHASE_ORDER');
+        const r = await db.prepare(
             `INSERT INTO purchase_orders (po_number, party_id, order_date, expected_delivery_date, subtotal, discount, tax_amount, grand_total, status, remarks, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, ?, ?)`
           )
@@ -1657,20 +1880,19 @@ export function createCoreRouter() {
         );
         for (const l of items) {
           const calc = computeLineTotals(l);
-          insItem.run(poId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
+          await insItem.run(poId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
         }
-        recordAudit(req.authUser!.name, 'CREATE', 'Purchase Orders', poNo, `Created PO ₹${totals.grandTotal} (stock updates on GRN)`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Purchase Orders', poNo, `Created PO ₹${totals.grandTotal} (stock updates on GRN)`);
         return { id: poId, po_number: poNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/goods-receipts', authMiddleware, (_req, res) => {
-    const grns = db
-      .prepare(
+  router.get('/goods-receipts', authMiddleware, wrap(async (_req, res) => {
+    const grns = await db.prepare(
         `SELECT gr.*, p.name as party_name, po.po_number
          FROM goods_receipts gr
          JOIN parties p ON p.id = gr.party_id
@@ -1686,10 +1908,10 @@ export function createCoreRouter() {
        JOIN warehouses w ON w.id = gri.warehouse_id
        WHERE gri.goods_receipt_id = ?`
     );
-    res.json(grns.map((g) => ({ ...g, items: itemStmt.all(g.id) })));
-  });
+    res.json(await Promise.all(grns.map(async (g) => ({ ...g, items: await itemStmt.all(g.id) }))));
+  }));
 
-  router.post('/goods-receipts', authMiddleware, requirePerm('purchase.write'), (req: AuthedRequest, res) => {
+  router.post('/goods-receipts', authMiddleware, requirePerm('purchase.write'), wrap(async (req: AuthedRequest, res) => {
     const { purchase_order_id, party_id, receipt_date, supplier_challan, remarks, items } = req.body as {
       purchase_order_id?: number | null;
       party_id: number;
@@ -1710,10 +1932,9 @@ export function createCoreRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const grnNo = nextDocNumber('GOODS_RECEIPT');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const grnNo = await nextDocNumber('GOODS_RECEIPT');
+        const r = await db.prepare(
             `INSERT INTO goods_receipts (grn_number, purchase_order_id, party_id, receipt_date, supplier_challan, remarks, status, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, 'Confirmed', ?, ?)`
           )
@@ -1731,20 +1952,20 @@ export function createCoreRouter() {
 
         for (const item of items) {
           if (item.quantity <= 0) throw new Error('Received quantity must be greater than zero');
-          db.prepare(
+          await db.prepare(
             `INSERT INTO goods_receipt_items (goods_receipt_id, po_item_id, product_id, warehouse_id, quantity, unit_price, quality_status)
              VALUES (?, ?, ?, ?, ?, ?, ?)`
           ).run(grnId, item.po_item_id || null, item.product_id, item.warehouse_id, item.quantity, item.unit_price, item.quality_status || 'Accepted');
 
           if (item.po_item_id) {
-            db.prepare('UPDATE purchase_order_items SET received_quantity = received_quantity + ? WHERE id = ?').run(
+            await db.prepare('UPDATE purchase_order_items SET received_quantity = received_quantity + ? WHERE id = ?').run(
               item.quantity,
               item.po_item_id
             );
           }
 
           // Stock rule: Stock increases ONLY on confirmed goods receipt
-          postStockMovement({
+          await postStockMovement({
             product_id: item.product_id,
             warehouse_id: item.warehouse_id,
             transaction_type: 'Purchase Goods Receipt',
@@ -1759,34 +1980,33 @@ export function createCoreRouter() {
         }
 
         if (purchase_order_id) {
-          const poItems = db
-            .prepare('SELECT ordered_quantity, received_quantity FROM purchase_order_items WHERE purchase_order_id = ?')
+          const poItems = await db.prepare('SELECT ordered_quantity, received_quantity FROM purchase_order_items WHERE purchase_order_id = ?')
             .all(purchase_order_id) as Array<{ ordered_quantity: number; received_quantity: number }>;
           const allRec = poItems.every((x) => x.received_quantity + 0.0001 >= x.ordered_quantity);
-          db.prepare('UPDATE purchase_orders SET status = ? WHERE id = ?').run(
+          await db.prepare('UPDATE purchase_orders SET status = ? WHERE id = ?').run(
             allRec ? 'Received' : 'Partially Received',
             purchase_order_id
           );
         }
 
-        recordAudit(req.authUser!.name, 'GRN', 'Purchase', grnNo, `Confirmed Goods Receipt and increased stock`);
+        await recordAudit(req.authUser!.name, 'GRN', 'Purchase', grnNo, `Confirmed Goods Receipt and increased stock`);
         return { id: grnId, grn_number: grnNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/purchase-bills', authMiddleware, (_req, res) => {
-    const bills = db
-      .prepare(
+  router.get('/purchase-bills', authMiddleware, wrap(async (_req, res) => {
+    const bills = await db.prepare(
         `SELECT pb.*, p.name as party_name, po.po_number, gr.grn_number,
-                COALESCE((SELECT SUM(pa.allocated_amount) FROM payment_allocations pa WHERE pa.purchase_bill_id = pb.id), 0) as paid_amount
+                COALESCE(palloc.paid_amount, 0) as paid_amount
          FROM purchase_bills pb
          JOIN parties p ON p.id = pb.party_id
          LEFT JOIN purchase_orders po ON po.id = pb.purchase_order_id
          LEFT JOIN goods_receipts gr ON gr.id = pb.goods_receipt_id
+         LEFT JOIN (SELECT purchase_bill_id, SUM(allocated_amount) as paid_amount FROM payment_allocations GROUP BY purchase_bill_id) palloc ON palloc.purchase_bill_id = pb.id
          ORDER BY pb.bill_date DESC, pb.id DESC`
       )
       .all() as Array<Record<string, unknown>>;
@@ -1798,20 +2018,20 @@ export function createCoreRouter() {
        WHERE pbi.purchase_bill_id = ?`
     );
     res.json(
-      bills.map((b) => {
+      await Promise.all(bills.map(async (b) => {
         const gt = Number(b.grand_total);
         const paid = Number(b.paid_amount);
         return {
           ...b,
           paid_amount: paid,
           balance_due: b.status === 'Cancelled' ? 0 : Math.max(0, fromPaise(toPaise(gt) - toPaise(paid))),
-          items: itemStmt.all(b.id),
+          items: await itemStmt.all(b.id),
         };
-      })
+      }))
     );
-  });
+  }));
 
-  router.post('/purchase-bills', authMiddleware, requirePerm('purchase.write'), (req: AuthedRequest, res) => {
+  router.post('/purchase-bills', authMiddleware, requirePerm('purchase.write'), wrap(async (req: AuthedRequest, res) => {
     const {
       supplier_invoice_number,
       party_id,
@@ -1839,10 +2059,9 @@ export function createCoreRouter() {
     }
     try {
       const totals = computeDocumentTotals(items, false, Number(additional_charges || 0), true);
-      const tx = db.transaction(() => {
-        const billNo = nextDocNumber('PURCHASE_BILL');
-        const r = db
-          .prepare(
+      const tx = db.transaction(async () => {
+        const billNo = await nextDocNumber('PURCHASE_BILL');
+        const r = await db.prepare(
             `INSERT INTO purchase_bills (
               bill_number, supplier_invoice_number, party_id, purchase_order_id, goods_receipt_id,
               bill_date, due_date, subtotal, discount, tax_amount, additional_charges, grand_total,
@@ -1873,12 +2092,12 @@ export function createCoreRouter() {
         );
         for (const l of items) {
           const calc = computeLineTotals(l);
-          insItem.run(billId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
+          await insItem.run(billId, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, calc.total);
         }
 
-        const purchaseAcc = getAccountIdByCode('5000');
-        const inputGstAcc = getAccountIdByCode('1300');
-        const apAcc = getAccountIdByCode('2000');
+        const purchaseAcc = await getAccountIdByCode('5000');
+        const inputGstAcc = await getAccountIdByCode('1300');
+        const apAcc = await getAccountIdByCode('2000');
         const purchaseDebit = fromPaise(
           toPaise(totals.taxableAmount) + toPaise(Number(additional_charges || 0)) + toPaise(totals.roundOff)
         );
@@ -1889,7 +2108,7 @@ export function createCoreRouter() {
         if (totals.taxAmount > 0) {
           jLines.push({ account_id: inputGstAcc, debit: totals.taxAmount, credit: 0, description: `Input GST ${billNo}` });
         }
-        postBalancedJournal({
+        await postBalancedJournal({
           voucher_type: 'Purchase',
           entry_date: bill_date || '2026-11-29',
           reference_number: billNo,
@@ -1898,18 +2117,17 @@ export function createCoreRouter() {
           lines: jLines,
         });
 
-        recordAudit(req.authUser!.name, 'CREATE', 'Purchase Bills', billNo, `Posted purchase bill ₹${totals.grandTotal}`);
+        await recordAudit(req.authUser!.name, 'CREATE', 'Purchase Bills', billNo, `Posted purchase bill ₹${totals.grandTotal}`);
         return { id: billId, bill_number: billNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
-  router.get('/purchase-returns', authMiddleware, (_req, res) => {
-    const rows = db
-      .prepare(
+  router.get('/purchase-returns', authMiddleware, wrap(async (_req, res) => {
+    const rows = await db.prepare(
         `SELECT prt.*, p.name as party_name, pr.product_name, w.name as warehouse_name, pb.bill_number
          FROM purchase_returns prt
          JOIN parties p ON p.id = prt.party_id
@@ -1920,9 +2138,9 @@ export function createCoreRouter() {
       )
       .all();
     res.json(rows);
-  });
+  }));
 
-  router.post('/purchase-returns', authMiddleware, requirePerm('purchase.write'), (req: AuthedRequest, res) => {
+  router.post('/purchase-returns', authMiddleware, requirePerm('purchase.write'), wrap(async (req: AuthedRequest, res) => {
     const { purchase_bill_id, party_id, product_id, warehouse_id, return_date, quantity, rate, reason } = req.body as {
       purchase_bill_id?: number | null;
       party_id: number;
@@ -1938,11 +2156,10 @@ export function createCoreRouter() {
       return;
     }
     try {
-      const tx = db.transaction(() => {
-        const retNo = nextDocNumber('PURCHASE_RETURN');
+      const tx = db.transaction(async () => {
+        const retNo = await nextDocNumber('PURCHASE_RETURN');
         const amount = fromPaise(Math.round(Number(quantity) * toPaise(Number(rate))));
-        const r = db
-          .prepare(
+        const r = await db.prepare(
             `INSERT INTO purchase_returns (return_number, purchase_bill_id, party_id, product_id, warehouse_id, return_date, quantity, rate, amount, reason, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
@@ -1961,7 +2178,7 @@ export function createCoreRouter() {
             new Date().toISOString()
           );
         const retId = Number(r.lastInsertRowid);
-        postStockMovement({
+        await postStockMovement({
           product_id,
           warehouse_id,
           transaction_type: 'Purchase Return',
@@ -1974,9 +2191,9 @@ export function createCoreRouter() {
           created_by: req.authUser!.name,
         });
         if (amount > 0) {
-          const apAcc = getAccountIdByCode('2000');
-          const purchaseAcc = getAccountIdByCode('5000');
-          postBalancedJournal({
+          const apAcc = await getAccountIdByCode('2000');
+          const purchaseAcc = await getAccountIdByCode('5000');
+          await postBalancedJournal({
             voucher_type: 'Purchase Return',
             entry_date: return_date || '2026-11-29',
             reference_number: retNo,
@@ -1988,14 +2205,14 @@ export function createCoreRouter() {
             ],
           });
         }
-        recordAudit(req.authUser!.name, 'RETURN', 'Purchase', retNo, `Recorded purchase return qty ${quantity}`);
+        await recordAudit(req.authUser!.name, 'RETURN', 'Purchase', retNo, `Recorded purchase return qty ${quantity}`);
         return { id: retId, return_number: retNo };
       });
-      res.status(201).json(tx());
+      res.status(201).json(await tx());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
-  });
+  }));
 
   return router;
 }

@@ -2,8 +2,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Manrope", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Manrope", "Noto Sans Tamil", "Nirmala UI", "Latha", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Public Sans", "Noto Sans Tamil", "Nirmala UI", "Latha", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
@@ -39,8 +39,8 @@
   --erp-shadow-panel: none;
   --erp-radius-panel: 6px;
   --erp-radius-control: 5px;
-  --erp-font-display: "Fraunces", Georgia, serif;
-  --erp-font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --erp-font-display: "Fraunces", "Noto Sans Tamil", "Nirmala UI", "Latha", Georgia, serif;
+  --erp-font-sans: "Plus Jakarta Sans", "Noto Sans Tamil", "Nirmala UI", "Latha", ui-sans-serif, system-ui, sans-serif;
   --erp-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
   --erp-heading-tracking: -0.02em;
 }
@@ -309,6 +309,7 @@
    Base Typography & Semantic Helpers
    ============================================================================ */
 @layer base {
+
   html,
   body {
     font-family: var(--erp-font-sans);
@@ -437,6 +438,7 @@
     opacity: 0;
     transform: translateY(4px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);
@@ -448,6 +450,7 @@
     opacity: 0;
     transform: translateX(24px);
   }
+
   to {
     opacity: 1;
     transform: translateX(0);
@@ -463,6 +466,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {
@@ -474,17 +478,37 @@
 }
 
 @media print {
+  @page {
+    size: A5 portrait;
+    margin: 6mm;
+  }
+
   html,
   body {
     background: #ffffff !important;
     color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
+
   .no-print {
     display: none !important;
   }
+
   .print-only {
     display: block !important;
   }
+
+  .print-backdrop {
+    position: static !important;
+    inset: auto !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    display: block !important;
+    overflow: visible !important;
+  }
+
   .print-sheet {
     box-shadow: none !important;
     border: none !important;
@@ -492,5 +516,24 @@
     padding: 0 !important;
     width: 100% !important;
     max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  .print-a5-page {
+    width: 100% !important;
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  tr,
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  thead {
+    display: table-header-group;
   }
 }

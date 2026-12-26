@@ -417,7 +417,7 @@ export function SlideOverDrawer({
           role="dialog"
           aria-modal="true"
           aria-label={title}
-          onClick={(e) => {
+          onMouseDown={(e) => {
             if (e.target === e.currentTarget) onClose();
           }}
         >
@@ -512,7 +512,7 @@ export function Modal({
           role="dialog"
           aria-modal="true"
           aria-label={title}
-          onClick={(e) => {
+          onMouseDown={(e) => {
             if (e.target === e.currentTarget) onClose();
           }}
         >

@@ -1,7 +1,7 @@
-import Database from 'better-sqlite3';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { createRequire } from 'node:module';
+import pg from 'pg';
 import {
   computeDocumentTotals,
   computeLineTotals,
@@ -12,13 +12,182 @@ import {
   validateBalancedJournal,
 } from '../shared/erpEngine';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const DB_PATH = path.join(DATA_DIR, 'sm_traders_erp.db');
+// Ensure PostgreSQL BIGINT (20) and NUMERIC (1700) return JS numbers
+pg.types.setTypeParser(20, (val: string) => Number(val));
+pg.types.setTypeParser(1700, (val: string) => Number(val));
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export interface PgRunResult {
+  changes: number;
+  lastInsertRowid: number;
+}
+
+export interface PgAdapter {
+  exec(sql: string): Promise<void>;
+  prepare(sql: string): {
+    run(...params: unknown[]): Promise<PgRunResult>;
+    get(...params: unknown[]): Promise<unknown>;
+    all(...params: unknown[]): Promise<unknown[]>;
+  };
+  transaction<T>(fn: () => Promise<T>): () => Promise<T>;
+  close(): Promise<void>;
+}
+
+const NO_ID_TABLES = new Set(['app_settings', 'user_sessions']);
+
+function convertPlaceholders(sql: string): string {
+  let out = '';
+  let idx = 1;
+  let inSingleQuote = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      out += `$${idx++}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function maybeAddReturningId(sql: string): string {
+  const trimmed = sql.trim();
+  const match = /^INSERT\s+INTO\s+([a-zA-Z0-9_]+)/i.exec(trimmed);
+  if (!match) return sql;
+  const table = match[1].toLowerCase();
+  if (NO_ID_TABLES.has(table) || /\bRETURNING\b/i.test(trimmed)) {
+    return sql;
+  }
+  return `${trimmed.replace(/;+$/, '')} RETURNING id`;
+}
+
+function getConfiguredSchema(): string {
+  const schema = (process.env.PG_SCHEMA || '').trim();
+  if (!schema) return '';
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)) {
+    throw new Error(`Invalid PG_SCHEMA "${schema}". Use letters, numbers, and underscores only.`);
+  }
+  return schema;
+}
+
+function createPgAdapter(): PgAdapter {
+  let pool: pg.Pool;
+  const pgSchema = getConfiguredSchema();
+  if (process.env.USE_PG_MEM === '1') {
+    const req = createRequire(import.meta.url);
+    const { newDb } = req('pg-mem') as typeof import('pg-mem');
+    const mem = newDb();
+    const MemPool = mem.adapters.createPg().Pool;
+    pool = new MemPool() as unknown as pg.Pool;
+  } else {
+    const connectionString =
+      process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5432/sm_traders_erp';
+    pool = new pg.Pool({
+      connectionString,
+      ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+      max: Number(process.env.PG_POOL_MAX || 20),
+      connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 10000),
+      options: pgSchema ? `-c search_path=${pgSchema}` : undefined,
+    });
+  }
+
+  type TxContext = {
+    client: pg.PoolClient;
+    depth: number;
+    enqueue: <R>(task: () => Promise<R>) => Promise<R>;
+  };
+  const txStore = new AsyncLocalStorage<TxContext>();
+
+  const query = async (sql: string, params: unknown[] = []) => {
+    const ctx = txStore.getStore();
+    if (ctx) {
+      return ctx.enqueue(() => ctx.client.query(sql, params));
+    }
+    return pool.query(sql, params);
+  };
+
+  return {
+    async exec(sql: string) {
+      await query(sql);
+    },
+    prepare(sql: string) {
+      const pgSql = convertPlaceholders(sql);
+      return {
+        async run(...params: unknown[]): Promise<PgRunResult> {
+          const finalSql = maybeAddReturningId(pgSql);
+          const res = await query(finalSql, params);
+          return {
+            changes: res.rowCount ?? 0,
+            lastInsertRowid: Number(res.rows?.[0]?.id ?? 0),
+          };
+        },
+        async get(...params: unknown[]) {
+          const res = await query(pgSql, params);
+          return res.rows[0];
+        },
+        async all(...params: unknown[]) {
+          const res = await query(pgSql, params);
+          return res.rows;
+        },
+      };
+    },
+    transaction<T>(fn: () => Promise<T>): () => Promise<T> {
+      return async () => {
+        const existing = txStore.getStore();
+        if (existing) {
+          const sp = `sp_${existing.depth}`;
+          await existing.enqueue(() => existing.client.query(`SAVEPOINT ${sp}`));
+          try {
+            const res = await txStore.run(
+              { client: existing.client, depth: existing.depth + 1, enqueue: existing.enqueue },
+              fn
+            );
+            await existing.enqueue(() => existing.client.query(`RELEASE SAVEPOINT ${sp}`));
+            return res;
+          } catch (err) {
+            await existing.enqueue(() => existing.client.query(`ROLLBACK TO SAVEPOINT ${sp}`));
+            await existing.enqueue(() => existing.client.query(`RELEASE SAVEPOINT ${sp}`));
+            throw err;
+          }
+        }
+        const client = await pool.connect();
+        let tail: Promise<unknown> = Promise.resolve();
+        const enqueue = <R>(task: () => Promise<R>): Promise<R> => {
+          const next = tail.then(task, task);
+          tail = next.catch(() => {});
+          return next;
+        };
+        try {
+          await enqueue(() => client.query('BEGIN'));
+          const res = await txStore.run({ client, depth: 1, enqueue }, fn);
+          await enqueue(() => client.query('COMMIT'));
+          return res;
+        } catch (err) {
+          try {
+            await enqueue(() => client.query('ROLLBACK'));
+          } catch {
+            // ignore rollback error
+          }
+          throw err;
+        } finally {
+          client.release();
+        }
+      };
+    },
+    async close() {
+      await pool.end();
+    },
+  };
+}
+
+export const db = createPgAdapter();
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -35,46 +204,50 @@ export function verifyPassword(password: string, stored: string): boolean {
   return crypto.timingSafeEqual(candidate, target);
 }
 
-export function nextDocNumber(docType: string): string {
-  const row = db
-    .prepare('SELECT id, prefix, next_number, pad_length FROM document_sequences WHERE doc_type = ?')
-    .get(docType) as { id: number; prefix: string; next_number: number; pad_length: number } | undefined;
+export async function nextDocNumber(docType: string): Promise<string> {
+  const row = (await db
+    .prepare(
+      'UPDATE document_sequences SET next_number = next_number + 1 WHERE doc_type = ? RETURNING prefix, next_number - 1 AS current_number, pad_length'
+    )
+    .get(docType)) as { prefix: string; current_number: number; pad_length: number } | undefined;
 
   if (!row) {
     throw new Error(`Document sequence not configured for ${docType}`);
   }
-  const num = `${row.prefix}${String(row.next_number).padStart(row.pad_length, '0')}`;
-  db.prepare('UPDATE document_sequences SET next_number = next_number + 1 WHERE id = ?').run(row.id);
-  return num;
+  return `${row.prefix}${String(row.current_number).padStart(row.pad_length, '0')}`;
 }
 
-export function recordAudit(
+export async function recordAudit(
   actor: string,
   action: string,
   moduleName: string,
   referenceNumber: string,
   details: string
 ) {
-  db.prepare(
-    `INSERT INTO audit_logs (actor, action, module_name, reference_number, details, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(actor, action, moduleName, referenceNumber, details, new Date().toISOString());
+  await db
+    .prepare(
+      `INSERT INTO audit_logs (actor, action, module_name, reference_number, details, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(actor, action, moduleName, referenceNumber, details, new Date().toISOString());
 }
 
-export function getAccountIdByCode(code: string): number {
-  const row = db.prepare('SELECT id FROM chart_of_accounts WHERE code = ?').get(code) as { id: number } | undefined;
+export async function getAccountIdByCode(code: string): Promise<number> {
+  const row = (await db.prepare('SELECT id FROM chart_of_accounts WHERE code = ?').get(code)) as
+    | { id: number }
+    | undefined;
   if (!row) throw new Error(`Account code ${code} not found in Chart of Accounts`);
   return row.id;
 }
 
-export function getStockBalance(productId: number, warehouseId: number): number {
-  const row = db
+export async function getStockBalance(productId: number, warehouseId: number): Promise<number> {
+  const row = (await db
     .prepare('SELECT quantity FROM stock_balances WHERE product_id = ? AND warehouse_id = ?')
-    .get(productId, warehouseId) as { quantity: number } | undefined;
+    .get(productId, warehouseId)) as { quantity: number } | undefined;
   return row ? roundQty(row.quantity) : 0;
 }
 
-export function postStockMovement(params: {
+export async function postStockMovement(params: {
   product_id: number;
   warehouse_id: number;
   transaction_type: string;
@@ -87,10 +260,10 @@ export function postStockMovement(params: {
   created_by: string;
   allowNegative?: boolean;
 }) {
-  const current = getStockBalance(params.product_id, params.warehouse_id);
+  const current = await getStockBalance(params.product_id, params.warehouse_id);
   const nextBal = roundQty(current + params.quantity_in - params.quantity_out);
   if (!params.allowNegative && nextBal < -0.0001) {
-    const prod = db.prepare('SELECT product_name FROM products WHERE id = ?').get(params.product_id) as
+    const prod = (await db.prepare('SELECT product_name FROM products WHERE id = ?').get(params.product_id)) as
       | { product_name: string }
       | undefined;
     throw new Error(
@@ -98,37 +271,41 @@ export function postStockMovement(params: {
     );
   }
 
-  db.prepare(
-    `INSERT INTO stock_balances (product_id, warehouse_id, quantity, reserved_quantity, updated_at)
-     VALUES (?, ?, ?, 0, ?)
-     ON CONFLICT(product_id, warehouse_id) DO UPDATE SET
-       quantity = excluded.quantity,
-       updated_at = excluded.updated_at`
-  ).run(params.product_id, params.warehouse_id, nextBal, new Date().toISOString());
+  await db
+    .prepare(
+      `INSERT INTO stock_balances (product_id, warehouse_id, quantity, reserved_quantity, updated_at)
+       VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT(product_id, warehouse_id) DO UPDATE SET
+         quantity = EXCLUDED.quantity,
+         updated_at = EXCLUDED.updated_at`
+    )
+    .run(params.product_id, params.warehouse_id, nextBal, new Date().toISOString());
 
-  db.prepare(
-    `INSERT INTO stock_movements (
-      product_id, warehouse_id, transaction_type, transaction_id, reference_number,
-      quantity_in, quantity_out, balance_after, movement_date, remarks, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    params.product_id,
-    params.warehouse_id,
-    params.transaction_type,
-    params.transaction_id,
-    params.reference_number,
-    roundQty(params.quantity_in),
-    roundQty(params.quantity_out),
-    nextBal,
-    params.movement_date,
-    params.remarks,
-    params.created_by,
-    new Date().toISOString()
-  );
+  await db
+    .prepare(
+      `INSERT INTO stock_movements (
+        product_id, warehouse_id, transaction_type, transaction_id, reference_number,
+        quantity_in, quantity_out, balance_after, movement_date, remarks, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      params.product_id,
+      params.warehouse_id,
+      params.transaction_type,
+      params.transaction_id,
+      params.reference_number,
+      roundQty(params.quantity_in),
+      roundQty(params.quantity_out),
+      nextBal,
+      params.movement_date,
+      params.remarks,
+      params.created_by,
+      new Date().toISOString()
+    );
   return nextBal;
 }
 
-export function postBalancedJournal(params: {
+export async function postBalancedJournal(params: {
   voucher_type: string;
   entry_date: string;
   reference_number: string;
@@ -146,8 +323,8 @@ export function postBalancedJournal(params: {
   if (!check.valid) {
     throw new Error(check.error ?? 'Journal entry is not balanced');
   }
-  const voucherNo = nextDocNumber('JOURNAL');
-  const res = db
+  const voucherNo = await nextDocNumber('JOURNAL');
+  const res = await db
     .prepare(
       `INSERT INTO journal_entries (voucher_number, voucher_type, entry_date, reference_number, narration, status, created_by, created_at)
        VALUES (?, ?, ?, ?, ?, 'Posted', ?, ?)`
@@ -162,12 +339,12 @@ export function postBalancedJournal(params: {
       new Date().toISOString()
     );
   const entryId = Number(res.lastInsertRowid);
-  const insertLine = db.prepare(
+  const insertLine = await db.prepare(
     `INSERT INTO journal_entry_lines (journal_entry_id, account_id, party_id, debit, credit, description)
      VALUES (?, ?, ?, ?, ?, ?)`
   );
   for (const line of params.lines) {
-    insertLine.run(
+    await insertLine.run(
       entryId,
       line.account_id,
       line.party_id ?? null,
@@ -179,15 +356,15 @@ export function postBalancedJournal(params: {
   return { id: entryId, voucher_number: voucherNo };
 }
 
-export function initSchema() {
-  db.exec(`
+export async function initSchema() {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS document_sequences (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       doc_type TEXT UNIQUE NOT NULL,
       label TEXT NOT NULL,
       prefix TEXT NOT NULL,
@@ -196,7 +373,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT NOT NULL,
       username TEXT UNIQUE NOT NULL,
       email TEXT NOT NULL,
@@ -213,7 +390,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       actor TEXT NOT NULL,
       action TEXT NOT NULL,
       module_name TEXT NOT NULL,
@@ -223,28 +400,28 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS product_categories (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       code TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS units (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       code TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS tax_rates (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
-      rate REAL NOT NULL,
+      rate DOUBLE PRECISION NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS warehouses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       code TEXT NOT NULL,
       location TEXT NOT NULL DEFAULT '',
@@ -252,7 +429,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS transporters (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       contact TEXT NOT NULL DEFAULT '',
       gstin TEXT NOT NULL DEFAULT '',
@@ -260,20 +437,20 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS payment_modes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       account_code TEXT NOT NULL DEFAULT '1020',
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS expense_categories (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS parties (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       party_code TEXT UNIQUE NOT NULL,
       name TEXT NOT NULL,
       party_type TEXT NOT NULL,
@@ -287,9 +464,9 @@ export function initSchema() {
       state TEXT NOT NULL DEFAULT 'Tamil Nadu',
       pincode TEXT NOT NULL DEFAULT '',
       gstin TEXT NOT NULL DEFAULT '',
-      opening_balance REAL NOT NULL DEFAULT 0,
+      opening_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
       balance_type TEXT NOT NULL DEFAULT 'Receivable',
-      credit_limit REAL NOT NULL DEFAULT 0,
+      credit_limit DOUBLE PRECISION NOT NULL DEFAULT 0,
       credit_days INTEGER NOT NULL DEFAULT 30,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
@@ -297,46 +474,46 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS products (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       product_code TEXT UNIQUE NOT NULL,
       product_name TEXT NOT NULL,
       category_id INTEGER NOT NULL REFERENCES product_categories(id),
       unit_id INTEGER NOT NULL REFERENCES units(id),
       product_type TEXT NOT NULL,
       hsn_code TEXT NOT NULL DEFAULT '',
-      purchase_price REAL NOT NULL DEFAULT 0,
-      selling_price REAL NOT NULL DEFAULT 0,
-      mrp REAL NOT NULL DEFAULT 0,
-      gst_rate REAL NOT NULL DEFAULT 18,
-      reorder_level REAL NOT NULL DEFAULT 10,
+      purchase_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+      selling_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+      mrp DOUBLE PRECISION NOT NULL DEFAULT 0,
+      gst_rate DOUBLE PRECISION NOT NULL DEFAULT 18,
+      reorder_level DOUBLE PRECISION NOT NULL DEFAULT 10,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS product_price_history (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       product_id INTEGER NOT NULL REFERENCES products(id),
-      old_purchase_price REAL NOT NULL,
-      new_purchase_price REAL NOT NULL,
-      old_selling_price REAL NOT NULL,
-      new_selling_price REAL NOT NULL,
+      old_purchase_price DOUBLE PRECISION NOT NULL,
+      new_purchase_price DOUBLE PRECISION NOT NULL,
+      old_selling_price DOUBLE PRECISION NOT NULL,
+      new_selling_price DOUBLE PRECISION NOT NULL,
       changed_by TEXT NOT NULL,
       changed_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sales_orders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       order_number TEXT UNIQUE NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       order_date TEXT NOT NULL,
       expected_delivery_date TEXT NOT NULL,
       billing_address TEXT NOT NULL DEFAULT '',
       delivery_address TEXT NOT NULL DEFAULT '',
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_amount REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
+      subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      grand_total DOUBLE PRECISION NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'Approved',
       notes TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -344,34 +521,36 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS sales_order_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       sales_order_id INTEGER NOT NULL REFERENCES sales_orders(id) ON DELETE CASCADE,
       product_id INTEGER NOT NULL REFERENCES products(id),
-      ordered_quantity REAL NOT NULL,
-      invoiced_quantity REAL NOT NULL DEFAULT 0,
-      unit_price REAL NOT NULL,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_rate REAL NOT NULL DEFAULT 18,
-      total REAL NOT NULL
+      ordered_quantity DOUBLE PRECISION NOT NULL,
+      invoiced_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      unit_price DOUBLE PRECISION NOT NULL,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_rate DOUBLE PRECISION NOT NULL DEFAULT 18,
+      total DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sales_invoices (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       invoice_number TEXT UNIQUE NOT NULL,
+      invoice_type TEXT NOT NULL DEFAULT 'GST_TAX_INVOICE',
       party_id INTEGER NOT NULL REFERENCES parties(id),
       sales_order_id INTEGER REFERENCES sales_orders(id),
       invoice_date TEXT NOT NULL,
       due_date TEXT NOT NULL,
+      place_of_supply TEXT NOT NULL DEFAULT 'Tamil Nadu (33)',
       billing_address TEXT NOT NULL DEFAULT '',
       shipping_address TEXT NOT NULL DEFAULT '',
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      taxable_amount REAL NOT NULL DEFAULT 0,
-      cgst REAL NOT NULL DEFAULT 0,
-      sgst REAL NOT NULL DEFAULT 0,
-      igst REAL NOT NULL DEFAULT 0,
-      round_off REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
+      subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      taxable_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      cgst DOUBLE PRECISION NOT NULL DEFAULT 0,
+      sgst DOUBLE PRECISION NOT NULL DEFAULT 0,
+      igst DOUBLE PRECISION NOT NULL DEFAULT 0,
+      round_off DOUBLE PRECISION NOT NULL DEFAULT 0,
+      grand_total DOUBLE PRECISION NOT NULL DEFAULT 0,
       payment_status TEXT NOT NULL DEFAULT 'Unpaid',
       dispatch_status TEXT NOT NULL DEFAULT 'Pending',
       status TEXT NOT NULL DEFAULT 'Posted',
@@ -381,21 +560,21 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS sales_invoice_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       invoice_id INTEGER NOT NULL REFERENCES sales_invoices(id) ON DELETE CASCADE,
       sales_order_item_id INTEGER REFERENCES sales_order_items(id),
       product_id INTEGER NOT NULL REFERENCES products(id),
-      quantity REAL NOT NULL,
-      dispatched_quantity REAL NOT NULL DEFAULT 0,
-      unit_price REAL NOT NULL,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_rate REAL NOT NULL DEFAULT 18,
-      taxable_amount REAL NOT NULL,
-      total REAL NOT NULL
+      quantity DOUBLE PRECISION NOT NULL,
+      dispatched_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      unit_price DOUBLE PRECISION NOT NULL,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_rate DOUBLE PRECISION NOT NULL DEFAULT 18,
+      taxable_amount DOUBLE PRECISION NOT NULL,
+      total DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS dispatches (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       dispatch_number TEXT UNIQUE NOT NULL,
       invoice_id INTEGER NOT NULL REFERENCES sales_invoices(id),
       party_id INTEGER NOT NULL REFERENCES parties(id),
@@ -413,24 +592,24 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS dispatch_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       dispatch_id INTEGER NOT NULL REFERENCES dispatches(id) ON DELETE CASCADE,
       invoice_item_id INTEGER NOT NULL REFERENCES sales_invoice_items(id),
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL
+      quantity DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS purchase_orders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       po_number TEXT UNIQUE NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       order_date TEXT NOT NULL,
       expected_delivery_date TEXT NOT NULL,
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_amount REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
+      subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      grand_total DOUBLE PRECISION NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'Approved',
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -438,19 +617,19 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS purchase_order_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       purchase_order_id INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
       product_id INTEGER NOT NULL REFERENCES products(id),
-      ordered_quantity REAL NOT NULL,
-      received_quantity REAL NOT NULL DEFAULT 0,
-      unit_price REAL NOT NULL,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_rate REAL NOT NULL DEFAULT 18,
-      total REAL NOT NULL
+      ordered_quantity DOUBLE PRECISION NOT NULL,
+      received_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      unit_price DOUBLE PRECISION NOT NULL,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_rate DOUBLE PRECISION NOT NULL DEFAULT 18,
+      total DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS goods_receipts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       grn_number TEXT UNIQUE NOT NULL,
       purchase_order_id INTEGER REFERENCES purchase_orders(id),
       party_id INTEGER NOT NULL REFERENCES parties(id),
@@ -463,18 +642,18 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS goods_receipt_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       goods_receipt_id INTEGER NOT NULL REFERENCES goods_receipts(id) ON DELETE CASCADE,
       po_item_id INTEGER REFERENCES purchase_order_items(id),
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL,
-      unit_price REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
+      unit_price DOUBLE PRECISION NOT NULL,
       quality_status TEXT NOT NULL DEFAULT 'Accepted'
     );
 
     CREATE TABLE IF NOT EXISTS purchase_bills (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       bill_number TEXT UNIQUE NOT NULL,
       supplier_invoice_number TEXT NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
@@ -482,11 +661,11 @@ export function initSchema() {
       goods_receipt_id INTEGER REFERENCES goods_receipts(id),
       bill_date TEXT NOT NULL,
       due_date TEXT NOT NULL,
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_amount REAL NOT NULL DEFAULT 0,
-      additional_charges REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
+      subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      additional_charges DOUBLE PRECISION NOT NULL DEFAULT 0,
+      grand_total DOUBLE PRECISION NOT NULL DEFAULT 0,
       payment_status TEXT NOT NULL DEFAULT 'Unpaid',
       status TEXT NOT NULL DEFAULT 'Posted',
       notes TEXT NOT NULL DEFAULT '',
@@ -495,52 +674,52 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS purchase_bill_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       purchase_bill_id INTEGER NOT NULL REFERENCES purchase_bills(id) ON DELETE CASCADE,
       product_id INTEGER NOT NULL REFERENCES products(id),
-      quantity REAL NOT NULL,
-      unit_price REAL NOT NULL,
-      discount REAL NOT NULL DEFAULT 0,
-      tax_rate REAL NOT NULL DEFAULT 18,
-      total REAL NOT NULL
+      quantity DOUBLE PRECISION NOT NULL,
+      unit_price DOUBLE PRECISION NOT NULL,
+      discount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      tax_rate DOUBLE PRECISION NOT NULL DEFAULT 18,
+      total DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS purchase_returns (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       return_number TEXT UNIQUE NOT NULL,
       purchase_bill_id INTEGER REFERENCES purchase_bills(id),
       party_id INTEGER NOT NULL REFERENCES parties(id),
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
       return_date TEXT NOT NULL,
-      quantity REAL NOT NULL,
-      rate REAL NOT NULL,
-      amount REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
+      rate DOUBLE PRECISION NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
       reason TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS stock_balances (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL DEFAULT 0,
-      reserved_quantity REAL NOT NULL DEFAULT 0,
+      quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      reserved_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       UNIQUE(product_id, warehouse_id)
     );
 
     CREATE TABLE IF NOT EXISTS stock_movements (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
       transaction_type TEXT NOT NULL,
       transaction_id INTEGER NOT NULL,
       reference_number TEXT NOT NULL,
-      quantity_in REAL NOT NULL DEFAULT 0,
-      quantity_out REAL NOT NULL DEFAULT 0,
-      balance_after REAL NOT NULL,
+      quantity_in DOUBLE PRECISION NOT NULL DEFAULT 0,
+      quantity_out DOUBLE PRECISION NOT NULL DEFAULT 0,
+      balance_after DOUBLE PRECISION NOT NULL,
       movement_date TEXT NOT NULL,
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -548,12 +727,12 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS stock_adjustments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       adjustment_number TEXT UNIQUE NOT NULL,
       product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
       adjustment_type TEXT NOT NULL,
-      quantity REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
       reason TEXT NOT NULL,
       adjustment_date TEXT NOT NULL,
       created_by TEXT NOT NULL,
@@ -561,12 +740,12 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS stock_transfers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       transfer_number TEXT UNIQUE NOT NULL,
       product_id INTEGER NOT NULL REFERENCES products(id),
       from_warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
       to_warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
       transfer_date TEXT NOT NULL,
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -574,40 +753,40 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS boms (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       bom_code TEXT UNIQUE NOT NULL,
       finished_product_id INTEGER NOT NULL REFERENCES products(id),
       version TEXT NOT NULL DEFAULT '1.0',
-      output_quantity REAL NOT NULL DEFAULT 1,
+      output_quantity DOUBLE PRECISION NOT NULL DEFAULT 1,
       effective_date TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS bom_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       bom_id INTEGER NOT NULL REFERENCES boms(id) ON DELETE CASCADE,
       raw_material_id INTEGER NOT NULL REFERENCES products(id),
-      quantity_required REAL NOT NULL,
-      wastage_percent REAL NOT NULL DEFAULT 0
+      quantity_required DOUBLE PRECISION NOT NULL,
+      wastage_percent DOUBLE PRECISION NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS production_orders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       production_number TEXT UNIQUE NOT NULL,
       finished_product_id INTEGER NOT NULL REFERENCES products(id),
       bom_id INTEGER NOT NULL REFERENCES boms(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      planned_quantity REAL NOT NULL,
-      completed_quantity REAL NOT NULL DEFAULT 0,
-      rejected_quantity REAL NOT NULL DEFAULT 0,
-      wastage_quantity REAL NOT NULL DEFAULT 0,
+      planned_quantity DOUBLE PRECISION NOT NULL,
+      completed_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      rejected_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      wastage_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
       planned_start_date TEXT NOT NULL,
       planned_completion_date TEXT NOT NULL,
       actual_start_date TEXT,
       actual_completion_date TEXT,
-      estimated_cost REAL NOT NULL DEFAULT 0,
-      actual_cost REAL NOT NULL DEFAULT 0,
+      estimated_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+      actual_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'Planned',
       responsible_user TEXT NOT NULL,
       notes TEXT NOT NULL DEFAULT '',
@@ -615,13 +794,13 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS material_issues (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       issue_number TEXT UNIQUE NOT NULL,
       production_order_id INTEGER NOT NULL REFERENCES production_orders(id),
       raw_material_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL,
-      unit_cost REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
+      unit_cost DOUBLE PRECISION NOT NULL,
       issue_date TEXT NOT NULL,
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -629,12 +808,12 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS material_returns (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       return_number TEXT UNIQUE NOT NULL,
       production_order_id INTEGER NOT NULL REFERENCES production_orders(id),
       raw_material_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      quantity REAL NOT NULL,
+      quantity DOUBLE PRECISION NOT NULL,
       return_date TEXT NOT NULL,
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -642,15 +821,15 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS production_receipts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       receipt_number TEXT UNIQUE NOT NULL,
       production_order_id INTEGER NOT NULL REFERENCES production_orders(id),
       finished_product_id INTEGER NOT NULL REFERENCES products(id),
       warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
-      accepted_quantity REAL NOT NULL,
-      rejected_quantity REAL NOT NULL DEFAULT 0,
-      wastage_quantity REAL NOT NULL DEFAULT 0,
-      labour_overhead_cost REAL NOT NULL DEFAULT 0,
+      accepted_quantity DOUBLE PRECISION NOT NULL,
+      rejected_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      wastage_quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+      labour_overhead_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
       receipt_date TEXT NOT NULL,
       remarks TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL,
@@ -658,11 +837,11 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS customer_receipts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       receipt_number TEXT UNIQUE NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       receipt_date TEXT NOT NULL,
-      amount REAL NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
       payment_mode TEXT NOT NULL,
       reference_number TEXT NOT NULL DEFAULT '',
       cheque_details TEXT NOT NULL DEFAULT '',
@@ -672,18 +851,18 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS receipt_allocations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       receipt_id INTEGER NOT NULL REFERENCES customer_receipts(id) ON DELETE CASCADE,
       invoice_id INTEGER NOT NULL REFERENCES sales_invoices(id),
-      allocated_amount REAL NOT NULL
+      allocated_amount DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS supplier_payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       payment_number TEXT UNIQUE NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       payment_date TEXT NOT NULL,
-      amount REAL NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
       payment_mode TEXT NOT NULL,
       reference_number TEXT NOT NULL DEFAULT '',
       remarks TEXT NOT NULL DEFAULT '',
@@ -692,14 +871,14 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS payment_allocations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       payment_id INTEGER NOT NULL REFERENCES supplier_payments(id) ON DELETE CASCADE,
       purchase_bill_id INTEGER NOT NULL REFERENCES purchase_bills(id),
-      allocated_amount REAL NOT NULL
+      allocated_amount DOUBLE PRECISION NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS followups (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       followup_category TEXT NOT NULL,
       communication_type TEXT NOT NULL,
@@ -714,7 +893,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS followup_activities (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       followup_id INTEGER NOT NULL REFERENCES followups(id) ON DELETE CASCADE,
       activity_date TEXT NOT NULL,
       discussion TEXT NOT NULL,
@@ -724,7 +903,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS complaints (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       complaint_number TEXT UNIQUE NOT NULL,
       party_id INTEGER NOT NULL REFERENCES parties(id),
       subject TEXT NOT NULL,
@@ -738,7 +917,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS chart_of_accounts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       code TEXT UNIQUE NOT NULL,
       name TEXT NOT NULL,
       account_type TEXT NOT NULL,
@@ -746,7 +925,7 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS journal_entries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       voucher_number TEXT UNIQUE NOT NULL,
       voucher_type TEXT NOT NULL,
       entry_date TEXT NOT NULL,
@@ -758,44 +937,139 @@ export function initSchema() {
     );
 
     CREATE TABLE IF NOT EXISTS journal_entry_lines (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       journal_entry_id INTEGER NOT NULL REFERENCES journal_entries(id) ON DELETE CASCADE,
       account_id INTEGER NOT NULL REFERENCES chart_of_accounts(id),
       party_id INTEGER REFERENCES parties(id),
-      debit REAL NOT NULL DEFAULT 0,
-      credit REAL NOT NULL DEFAULT 0,
+      debit DOUBLE PRECISION NOT NULL DEFAULT 0,
+      credit DOUBLE PRECISION NOT NULL DEFAULT 0,
       description TEXT NOT NULL DEFAULT ''
     );
+
+    CREATE TABLE IF NOT EXISTS sales_returns (
+      id SERIAL PRIMARY KEY,
+      return_number TEXT UNIQUE NOT NULL,
+      sales_invoice_id INTEGER NOT NULL REFERENCES sales_invoices(id),
+      party_id INTEGER NOT NULL REFERENCES parties(id),
+      warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+      return_date TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      total_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Posted',
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sales_return_items (
+      id SERIAL PRIMARY KEY,
+      sales_return_id INTEGER NOT NULL REFERENCES sales_returns(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      quantity DOUBLE PRECISION NOT NULL,
+      unit_price DOUBLE PRECISION NOT NULL,
+      tax_rate DOUBLE PRECISION NOT NULL DEFAULT 5,
+      total DOUBLE PRECISION NOT NULL
+    );
   `);
+
+  const ensureColumn = async (table: string, col: string, def: string) => {
+    const cols = (await db.prepare(`SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?`).all(table)) as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+    }
+  };
+  await ensureColumn('sales_invoices', 'invoice_type', "TEXT NOT NULL DEFAULT 'GST_TAX_INVOICE'");
+  await ensureColumn('sales_invoices', 'place_of_supply', "TEXT NOT NULL DEFAULT 'Tamil Nadu (33)'");
+  await ensureColumn('sales_invoices', 'shipping_same_as_billing', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn('sales_orders', 'shipping_same_as_billing', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn('parties', 'shipping_same_as_billing', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn('parties', 'region_code', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn('parties', 'is_npa', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('parties', 'is_return_flag', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('parties', 'legal_name', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn('parties', 'address_line2', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn('parties', 'landmark', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn('parties', 'gst_type', "TEXT NOT NULL DEFAULT 'Registered'");
+  await ensureColumn('parties', 'tax_preference', "TEXT NOT NULL DEFAULT 'Taxable'");
+  await ensureColumn('products', 'tax_preference', "TEXT NOT NULL DEFAULT 'Taxable'");
+  await ensureColumn('dispatches', 'freight_type', "TEXT NOT NULL DEFAULT 'To-Pay'");
+  await ensureColumn('dispatches', 'total_boxes', 'INTEGER NOT NULL DEFAULT 0');
+
+  // Replace legacy electrical placeholder categories if present on existing DBs
+  const legacyCatMap: Array<[string, string, string]> = [
+    ['RM-STL', 'Asafoetida Raw Materials', 'RM-ASA'],
+    ['RM-FST', 'Packaging Materials', 'PK-MAT'],
+    ['FG-ENC', 'Semi-Finished Goods', 'SF-ASA'],
+    ['FG-PNL', 'Finished Goods (Kayapodi / Perungayam)', 'FG-KAY'],
+    ['TR-ELC', 'Trading Goods', 'TR-GEN'],
+  ];
+  for (const [oldCode, newName, newCode] of legacyCatMap) {
+    await db.prepare('UPDATE product_categories SET name = ?, code = ? WHERE code = ?').run(newName, newCode, oldCode);
+  }
+
+  // Ensure new sequences & SM Traders Virudhunagar defaults exist on existing DBs
+  const seqCount = ((await db.prepare('SELECT COUNT(*) as c FROM document_sequences').get()) as { c: number }).c;
+  if (seqCount > 0) {
+    await db.prepare(
+      'INSERT INTO document_sequences (doc_type, label, prefix, next_number, pad_length) VALUES (?, ?, ?, ?, ?) ON CONFLICT (doc_type) DO NOTHING'
+    ).run('CASH_BILL', 'Cash Bill', 'CASH-2627-', 1, 4);
+    await db.prepare(
+      'INSERT INTO document_sequences (doc_type, label, prefix, next_number, pad_length) VALUES (?, ?, ?, ?, ?) ON CONFLICT (doc_type) DO NOTHING'
+    ).run('SALES_RETURN', 'Sales Return', 'SR-2627-', 1, 4);
+    await db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING').run('setup_completed', 'true');
+  }
+  const settingDefaults: Array<[string, string]> = [
+    ['company_tamil_tagline', 'கூட்டு பெருங்காயம் உற்பத்தியாளர்'],
+    ['thirukkural_quote', 'அறனீனும் இன்பமும் ஈனும் திறனறிந்து தீதின்றி வந்த பொருள்'],
+    ['bank_name', 'Union Bank Of India, Virudhunagar'],
+    ['bank_account_name', 'SM TRADERS'],
+    ['bank_account_number', '561505080000004'],
+    ['bank_ifsc', 'UBIN0556157'],
+    ['gpay_number', '9488419915'],
+    ['jurisdiction_text', 'Subject to Virudhunagar / Madurai Jurisdiction'],
+    ['paper_size', 'A5'],
+  ];
+  const insSetting = await db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING');
+  for (const [k, v] of settingDefaults) await insSetting.run(k, v);
 }
 
-export function seedIfEmpty() {
-  const existing = db.prepare('SELECT COUNT(*) as c FROM parties').get() as { c: number };
+export async function seedIfEmpty() {
+  const existing = await db.prepare('SELECT COUNT(*) as c FROM parties').get() as { c: number };
   if (existing.c > 0) return;
 
-  const seedTx = db.transaction(() => {
+  const seedTx = db.transaction(async () => {
     const now = new Date().toISOString();
 
-    // App Settings
+    // App Settings (SM Traders — Virudhunagar Asafoetida Manufacturer)
     const settings: Array<[string, string]> = [
       ['company_name', 'SM Traders'],
-      ['company_tagline', 'Industrial Manufacturing & Hardware Trading'],
-      ['company_address', 'No. 42, SIDCO Industrial Estate, Ambattur, Chennai, Tamil Nadu - 600098'],
+      ['company_tagline', 'Manufacturer of Asafoetida'],
+      ['company_tamil_tagline', 'கூட்டு பெருங்காயம் உற்பத்தியாளர்'],
+      ['thirukkural_quote', 'அறனீனும் இன்பமும் ஈனும் திறனறிந்து தீதின்றி வந்த பொருள்'],
+      ['company_address', '1/218/4, Kooraikundu Road, Opp. To Amala Match Works, Kooraikundu, Virudhunagar, Tamil Nadu - 626003'],
       ['company_state', 'Tamil Nadu'],
-      ['company_gstin', '33AABCS4821M1Z5'],
-      ['company_phone', '+91 44 2625 4810'],
-      ['company_email', 'accounts@smtraders.in'],
+      ['company_gstin', '33CLGPS0110L1ZB'],
+      ['company_phone', '94884 19915 · 86670 10858'],
+      ['company_email', 'smtradersvpt@gmail.com'],
+      ['bank_name', 'Union Bank Of India, Virudhunagar'],
+      ['bank_account_name', 'SM TRADERS'],
+      ['bank_account_number', '561505080000004'],
+      ['bank_ifsc', 'UBIN0556157'],
+      ['gpay_number', '9488419915'],
+      ['jurisdiction_text', 'Subject to Virudhunagar / Madurai Jurisdiction'],
       ['financial_year', '2026-27'],
       ['communication_types', JSON.stringify(['Telephone', 'Grievance', 'Complaint', 'Email', 'In-Person Visit'])],
-      ['paper_size', 'A4'],
+      ['paper_size', 'A5'],
+      ['setup_completed', 'false'],
     ];
-    const insertSetting = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
-    for (const [k, v] of settings) insertSetting.run(k, v);
+    const insertSetting = await db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value');
+    for (const [k, v] of settings) await insertSetting.run(k, v);
 
     // Document sequences
     const seqs = [
       ['SALES_ORDER', 'Sales Order', 'SO-2627-', 1, 4],
       ['SALES_INVOICE', 'Sales Invoice', 'INV-2627-', 1, 4],
+      ['CASH_BILL', 'Cash Bill', 'CASH-2627-', 1, 4],
+      ['SALES_RETURN', 'Sales Return', 'SR-2627-', 1, 4],
       ['DISPATCH', 'Dispatch Challan', 'DSP-2627-', 1, 4],
       ['PURCHASE_ORDER', 'Purchase Order', 'PO-2627-', 1, 4],
       ['GOODS_RECEIPT', 'Goods Receipt (GRN)', 'GRN-2627-', 1, 4],
@@ -815,7 +1089,7 @@ export function seedIfEmpty() {
     const insertSeq = db.prepare(
       'INSERT INTO document_sequences (doc_type, label, prefix, next_number, pad_length) VALUES (?, ?, ?, ?, ?)'
     );
-    for (const s of seqs) insertSeq.run(...s);
+    for (const s of seqs) await insertSeq.run(...s);
 
     // Users (all 8 roles represented)
     const defaultPw = process.env.ERP_DEFAULT_PASSCODE || 'smtraders@2026';
@@ -834,7 +1108,7 @@ export function seedIfEmpty() {
       'INSERT INTO users (name, username, email, role, password_hash, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)'
     );
     for (const [name, username, email, role] of users) {
-      insertUser.run(name, username, email, role, pwHash, now);
+      await insertUser.run(name, username, email, role, pwHash, now);
     }
 
     // Chart of Accounts
@@ -858,18 +1132,18 @@ export function seedIfEmpty() {
     const insertAcc = db.prepare(
       'INSERT INTO chart_of_accounts (code, name, account_type, sub_type) VALUES (?, ?, ?, ?)'
     );
-    for (const a of accounts) insertAcc.run(...a);
+    for (const a of accounts) await insertAcc.run(...a);
 
     // Masters: Categories, Units, Tax Rates, Warehouses, Transporters, Payment Modes, Expense Categories
     const categories = [
-      ['Steel Raw Materials', 'RM-STL'],
-      ['Industrial Fasteners', 'RM-FST'],
-      ['Fabricated Enclosures', 'FG-ENC'],
-      ['Control Panels & Mounts', 'FG-PNL'],
-      ['Electrical Trading Goods', 'TR-ELC'],
+      ['Asafoetida Raw Materials', 'RM-ASA'],
+      ['Packaging Materials', 'PK-MAT'],
+      ['Semi-Finished Goods', 'SF-ASA'],
+      ['Finished Goods (Kayapodi / Perungayam)', 'FG-KAY'],
+      ['Trading Goods', 'TR-GEN'],
     ];
     for (const [n, c] of categories) {
-      db.prepare('INSERT INTO product_categories (name, code) VALUES (?, ?)').run(n, c);
+      await db.prepare('INSERT INTO product_categories (name, code) VALUES (?, ?)').run(n, c);
     }
 
     const units = [
@@ -881,7 +1155,7 @@ export function seedIfEmpty() {
       ['Litre', 'LTR'],
     ];
     for (const [n, c] of units) {
-      db.prepare('INSERT INTO units (name, code) VALUES (?, ?)').run(n, c);
+      await db.prepare('INSERT INTO units (name, code) VALUES (?, ?)').run(n, c);
     }
 
     const taxRates = [
@@ -892,7 +1166,7 @@ export function seedIfEmpty() {
       ['GST 28%', 28],
     ];
     for (const [n, r] of taxRates) {
-      db.prepare('INSERT INTO tax_rates (name, rate) VALUES (?, ?)').run(n, r);
+      await db.prepare('INSERT INTO tax_rates (name, rate) VALUES (?, ?)').run(n, r);
     }
 
     const warehouses = [
@@ -901,7 +1175,7 @@ export function seedIfEmpty() {
       ['Trading Dispatch Hub', 'WH-TRD', 'Guindy Depot, Chennai'],
     ];
     for (const [n, c, l] of warehouses) {
-      db.prepare('INSERT INTO warehouses (name, code, location) VALUES (?, ?, ?)').run(n, c, l);
+      await db.prepare('INSERT INTO warehouses (name, code, location) VALUES (?, ?, ?)').run(n, c, l);
     }
 
     const transporters = [
@@ -910,7 +1184,7 @@ export function seedIfEmpty() {
       ['Sri Balaji Roadlines', '+91 94441 88902', '33AADCS2134F1Z7'],
     ];
     for (const [n, c, g] of transporters) {
-      db.prepare('INSERT INTO transporters (name, contact, gstin) VALUES (?, ?, ?)').run(n, c, g);
+      await db.prepare('INSERT INTO transporters (name, contact, gstin) VALUES (?, ?, ?)').run(n, c, g);
     }
 
     const payModes = [
@@ -920,12 +1194,12 @@ export function seedIfEmpty() {
       ['Cash', '1010'],
     ];
     for (const [n, acc] of payModes) {
-      db.prepare('INSERT INTO payment_modes (name, account_code) VALUES (?, ?)').run(n, acc);
+      await db.prepare('INSERT INTO payment_modes (name, account_code) VALUES (?, ?)').run(n, acc);
     }
 
     const expCats = ['Freight & Logistics', 'Factory Power & Utilities', 'Office & Administrative', 'Machine Maintenance'];
     for (const n of expCats) {
-      db.prepare('INSERT INTO expense_categories (name) VALUES (?)').run(n);
+      await db.prepare('INSERT INTO expense_categories (name) VALUES (?)').run(n);
     }
 
     // Parties (Customers, Suppliers, Both)
@@ -1045,7 +1319,7 @@ export function seedIfEmpty() {
         30,
       ],
     ];
-    const insertParty = db.prepare(`
+    const insertParty = await db.prepare(`
       INSERT INTO parties (
         party_code, name, party_type, contact_person, mobile, alternate_mobile, email,
         address, shipping_address, city, state, pincode, gstin,
@@ -1053,7 +1327,7 @@ export function seedIfEmpty() {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `);
     for (const p of partiesData) {
-      insertParty.run(...p, now, now);
+      await insertParty.run(...p, now, now);
     }
 
     // Products (Raw Materials, Finished Goods, Trading Products)
@@ -1082,21 +1356,21 @@ export function seedIfEmpty() {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `);
     for (const pr of productsData) {
-      insertProduct.run(...pr, now, now);
+      await insertProduct.run(...pr, now, now);
     }
 
     // Opening Accounting Entry (Cash, Bank, Opening Receivables, Opening Inventory vs Payables & Owner Capital)
-    const cashAcc = getAccountIdByCode('1010');
-    const bankAcc = getAccountIdByCode('1020');
-    const arAcc = getAccountIdByCode('1100');
-    const invAcc = getAccountIdByCode('1200');
-    const inputGstAcc = getAccountIdByCode('1300');
-    const apAcc = getAccountIdByCode('2000');
-    const outputGstAcc = getAccountIdByCode('2100');
-    const capitalAcc = getAccountIdByCode('3000');
-    const salesAcc = getAccountIdByCode('4000');
-    const purchaseAcc = getAccountIdByCode('5000');
-    const powerAcc = getAccountIdByCode('5300');
+    const cashAcc = await getAccountIdByCode('1010');
+    const bankAcc = await getAccountIdByCode('1020');
+    const arAcc = await getAccountIdByCode('1100');
+    const invAcc = await getAccountIdByCode('1200');
+    const inputGstAcc = await getAccountIdByCode('1300');
+    const apAcc = await getAccountIdByCode('2000');
+    const outputGstAcc = await getAccountIdByCode('2100');
+    const capitalAcc = await getAccountIdByCode('3000');
+    const salesAcc = await getAccountIdByCode('4000');
+    const purchaseAcc = await getAccountIdByCode('5000');
+    const powerAcc = await getAccountIdByCode('5300');
 
     // Opening Stock Posting (via Stock Ledger!)
     const openingStocks: Array<[number, number, number]> = [
@@ -1111,7 +1385,7 @@ export function seedIfEmpty() {
     ];
     let openingInvValuePaise = 0;
     for (const [prodId, whId, qty] of openingStocks) {
-      postStockMovement({
+      await postStockMovement({
         product_id: prodId,
         warehouse_id: whId,
         transaction_type: 'Opening Stock',
@@ -1123,7 +1397,7 @@ export function seedIfEmpty() {
         remarks: 'FY 2026-27 Approved Opening Stock',
         created_by: 'Suresh Murugan',
       });
-      const pRow = db.prepare('SELECT purchase_price FROM products WHERE id = ?').get(prodId) as { purchase_price: number };
+      const pRow = await db.prepare('SELECT purchase_price FROM products WHERE id = ?').get(prodId) as { purchase_price: number };
       openingInvValuePaise += Math.round(qty * toPaise(pRow.purchase_price));
     }
     const openingInvValue = fromPaise(openingInvValuePaise);
@@ -1135,7 +1409,7 @@ export function seedIfEmpty() {
       toPaise(openingCash) + toPaise(openingBank) + toPaise(openingArTotal) + openingInvValuePaise - toPaise(openingApTotal)
     );
 
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Opening',
       entry_date: '2026-04-01',
       reference_number: 'OPEN-2627',
@@ -1155,66 +1429,61 @@ export function seedIfEmpty() {
     });
 
     // BOMs (for Finished Goods 5 and 6)
-    const bom1Res = db
-      .prepare(
+    const bom1Res = await db.prepare(
         `INSERT INTO boms (bom_code, finished_product_id, version, output_quantity, effective_date, is_active, created_at)
          VALUES ('BOM-ENC-6040-V1', 5, '1.0', 1, '2026-04-01', 1, ?)`
       )
       .run(now);
     const bom1Id = Number(bom1Res.lastInsertRowid);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 1, 1.2, 5);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 2, 0.8, 3);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 3, 0.25, 0);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 4, 2, 0);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 1, 1.2, 5);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 2, 0.8, 3);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 3, 0.25, 0);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom1Id, 4, 2, 0);
 
-    const bom2Res = db
-      .prepare(
+    const bom2Res = await db.prepare(
         `INSERT INTO boms (bom_code, finished_product_id, version, output_quantity, effective_date, is_active, created_at)
          VALUES ('BOM-PNL-DB12-V1', 6, '1.0', 1, '2026-04-01', 1, ?)`
       )
       .run(now);
     const bom2Id = Number(bom2Res.lastInsertRowid);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 1, 0.75, 4);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 2, 0.5, 2);
-    db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 4, 1, 0);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 1, 0.75, 4);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 2, 0.5, 2);
+    await db.prepare('INSERT INTO bom_items (bom_id, raw_material_id, quantity_required, wastage_percent) VALUES (?, ?, ?, ?)').run(bom2Id, 4, 1, 0);
 
     // Purchase Order + Goods Receipt + Purchase Bill (Bharat Steel)
-    const poNo = nextDocNumber('PURCHASE_ORDER');
+    const poNo = await nextDocNumber('PURCHASE_ORDER');
     const poItems = [{ product_id: 1, qty: 40, rate: 1850, discount: 0, tax: 18 }];
     const poTot = computeDocumentTotals(
       poItems.map((i) => ({ quantity: i.qty, unit_price: i.rate, discount: i.discount, tax_rate: i.tax })),
       false
     );
-    const poRes = db
-      .prepare(
+    const poRes = await db.prepare(
         `INSERT INTO purchase_orders (po_number, party_id, order_date, expected_delivery_date, subtotal, discount, tax_amount, grand_total, status, remarks, created_by, created_at)
          VALUES (?, 4, '2026-11-05', '2026-11-10', ?, ?, ?, ?, 'Received', 'Monthly CRCA 16G sheet replenishment', 'Prakash Natarajan', ?)`
       )
       .run(poNo, poTot.subtotal, poTot.discount, poTot.taxAmount, poTot.grandTotal, now);
     const poId = Number(poRes.lastInsertRowid);
     const poItemCalc = computeLineTotals({ quantity: 40, unit_price: 1850, discount: 0, tax_rate: 18 });
-    const poItemRes = db
-      .prepare(
+    const poItemRes = await db.prepare(
         `INSERT INTO purchase_order_items (purchase_order_id, product_id, ordered_quantity, received_quantity, unit_price, discount, tax_rate, total)
          VALUES (?, 1, 40, 40, 1850, 0, 18, ?)`
       )
       .run(poId, poItemCalc.total);
     const poItemId = Number(poItemRes.lastInsertRowid);
 
-    const grnNo = nextDocNumber('GOODS_RECEIPT');
-    const grnRes = db
-      .prepare(
+    const grnNo = await nextDocNumber('GOODS_RECEIPT');
+    const grnRes = await db.prepare(
         `INSERT INTO goods_receipts (grn_number, purchase_order_id, party_id, receipt_date, supplier_challan, remarks, status, created_by, created_at)
          VALUES (?, ?, 4, '2026-11-09', 'BSC-DC-4491', 'Inspected gauge thickness OK', 'Confirmed', 'Vignesh Kumar', ?)`
       )
       .run(grnNo, poId, now);
     const grnId = Number(grnRes.lastInsertRowid);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO goods_receipt_items (goods_receipt_id, po_item_id, product_id, warehouse_id, quantity, unit_price, quality_status)
        VALUES (?, ?, 1, 2, 40, 1850, 'Accepted')`
     ).run(grnId, poItemId);
 
-    postStockMovement({
+    await postStockMovement({
       product_id: 1,
       warehouse_id: 2,
       transaction_type: 'Purchase Goods Receipt',
@@ -1227,9 +1496,8 @@ export function seedIfEmpty() {
       created_by: 'Vignesh Kumar',
     });
 
-    const pbNo = nextDocNumber('PURCHASE_BILL');
-    const pbRes = db
-      .prepare(
+    const pbNo = await nextDocNumber('PURCHASE_BILL');
+    const pbRes = await db.prepare(
         `INSERT INTO purchase_bills (
           bill_number, supplier_invoice_number, party_id, purchase_order_id, goods_receipt_id,
           bill_date, due_date, subtotal, discount, tax_amount, additional_charges, grand_total,
@@ -1238,12 +1506,12 @@ export function seedIfEmpty() {
       )
       .run(pbNo, poId, grnId, poTot.subtotal, poTot.discount, poTot.taxAmount, poTot.grandTotal, now);
     const pbId = Number(pbRes.lastInsertRowid);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO purchase_bill_items (purchase_bill_id, product_id, quantity, unit_price, discount, tax_rate, total)
        VALUES (?, 1, 40, 1850, 0, 18, ?)`
     ).run(pbId, poItemCalc.total);
 
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Purchase',
       entry_date: '2026-11-09',
       reference_number: pbNo,
@@ -1257,19 +1525,18 @@ export function seedIfEmpty() {
     });
 
     // Partial Supplier Payment against PB-2627-0001
-    const payNo = nextDocNumber('SUPPLIER_PAYMENT');
-    const payRes = db
-      .prepare(
+    const payNo = await nextDocNumber('SUPPLIER_PAYMENT');
+    const payRes = await db.prepare(
         `INSERT INTO supplier_payments (payment_number, party_id, payment_date, amount, payment_mode, reference_number, remarks, created_by, created_at)
          VALUES (?, 4, '2026-11-18', 50000, 'Bank Transfer (NEFT/RTGS)', 'HDFCN26322190441', 'Part payment against CRCA supply', 'Lakshmi Narayanan', ?)`
       )
       .run(payNo, now);
     const payId = Number(payRes.lastInsertRowid);
-    db.prepare('INSERT INTO payment_allocations (payment_id, purchase_bill_id, allocated_amount) VALUES (?, ?, 50000)').run(
+    await db.prepare('INSERT INTO payment_allocations (payment_id, purchase_bill_id, allocated_amount) VALUES (?, ?, 50000)').run(
       payId,
       pbId
     );
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Payment',
       entry_date: '2026-11-18',
       reference_number: payNo,
@@ -1282,23 +1549,21 @@ export function seedIfEmpty() {
     });
 
     // Open Purchase Order 2 (Precision Fasteners - awaiting GRN)
-    const po2No = nextDocNumber('PURCHASE_ORDER');
+    const po2No = await nextDocNumber('PURCHASE_ORDER');
     const po2Tot = computeDocumentTotals([{ quantity: 60, unit_price: 95, discount: 0, tax_rate: 18 }], false);
-    const po2Res = db
-      .prepare(
+    const po2Res = await db.prepare(
         `INSERT INTO purchase_orders (po_number, party_id, order_date, expected_delivery_date, subtotal, discount, tax_amount, grand_total, status, remarks, created_by, created_at)
          VALUES (?, 5, '2026-11-24', '2026-12-02', ?, ?, ?, ?, 'Approved', 'Cam lock assembly replenishment', 'Prakash Natarajan', ?)`
       )
       .run(po2No, po2Tot.subtotal, po2Tot.discount, po2Tot.taxAmount, po2Tot.grandTotal, now);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO purchase_order_items (purchase_order_id, product_id, ordered_quantity, received_quantity, unit_price, discount, tax_rate, total)
        VALUES (?, 4, 60, 0, 95, 0, 18, ?)`
     ).run(Number(po2Res.lastInsertRowid), po2Tot.grandTotal);
 
     // Production Order 1 (Completed) + Production Order 2 (In Progress)
-    const prd1No = nextDocNumber('PRODUCTION_ORDER');
-    const prd1Res = db
-      .prepare(
+    const prd1No = await nextDocNumber('PRODUCTION_ORDER');
+    const prd1Res = await db.prepare(
         `INSERT INTO production_orders (
           production_number, finished_product_id, bom_id, warehouse_id, planned_quantity,
           completed_quantity, rejected_quantity, wastage_quantity,
@@ -1309,14 +1574,13 @@ export function seedIfEmpty() {
       .run(prd1No, bom1Id, now);
     const prd1Id = Number(prd1Res.lastInsertRowid);
 
-    const mi1No = nextDocNumber('MATERIAL_ISSUE');
-    const mi1Res = db
-      .prepare(
+    const mi1No = await nextDocNumber('MATERIAL_ISSUE');
+    const mi1Res = await db.prepare(
         `INSERT INTO material_issues (issue_number, production_order_id, raw_material_id, warehouse_id, quantity, unit_cost, issue_date, remarks, created_by, created_at)
          VALUES (?, ?, 1, 2, 25.2, 1850, '2026-11-10', 'Issued CRCA sheets for PRD-0001', 'Vignesh Kumar', ?)`
       )
       .run(mi1No, prd1Id, now);
-    postStockMovement({
+    await postStockMovement({
       product_id: 1,
       warehouse_id: 2,
       transaction_type: 'Material Issue',
@@ -1329,9 +1593,8 @@ export function seedIfEmpty() {
       created_by: 'Vignesh Kumar',
     });
 
-    const prcp1No = nextDocNumber('PRODUCTION_RECEIPT');
-    const prcp1Res = db
-      .prepare(
+    const prcp1No = await nextDocNumber('PRODUCTION_RECEIPT');
+    const prcp1Res = await db.prepare(
         `INSERT INTO production_receipts (
           receipt_number, production_order_id, finished_product_id, warehouse_id,
           accepted_quantity, rejected_quantity, wastage_quantity, labour_overhead_cost,
@@ -1339,7 +1602,7 @@ export function seedIfEmpty() {
         ) VALUES (?, ?, 5, 1, 19, 1, 1.2, 4200, '2026-11-14', 'QC passed 19 units, 1 weld defect rejected', 'Vignesh Kumar', ?)`
       )
       .run(prcp1No, prd1Id, now);
-    postStockMovement({
+    await postStockMovement({
       product_id: 5,
       warehouse_id: 1,
       transaction_type: 'Production Receipt',
@@ -1353,9 +1616,8 @@ export function seedIfEmpty() {
     });
 
     // Production Order 2 (In Progress - Materials Issued)
-    const prd2No = nextDocNumber('PRODUCTION_ORDER');
-    const prd2Res = db
-      .prepare(
+    const prd2No = await nextDocNumber('PRODUCTION_ORDER');
+    const prd2Res = await db.prepare(
         `INSERT INTO production_orders (
           production_number, finished_product_id, bom_id, warehouse_id, planned_quantity,
           completed_quantity, rejected_quantity, wastage_quantity,
@@ -1365,14 +1627,13 @@ export function seedIfEmpty() {
       )
       .run(prd2No, bom2Id, now);
     const prd2Id = Number(prd2Res.lastInsertRowid);
-    const mi2No = nextDocNumber('MATERIAL_ISSUE');
-    const mi2Res = db
-      .prepare(
+    const mi2No = await nextDocNumber('MATERIAL_ISSUE');
+    const mi2Res = await db.prepare(
         `INSERT INTO material_issues (issue_number, production_order_id, raw_material_id, warehouse_id, quantity, unit_cost, issue_date, remarks, created_by, created_at)
          VALUES (?, ?, 1, 2, 19.5, 1850, '2026-11-26', 'Issued CRCA sheets to shop floor', 'Vignesh Kumar', ?)`
       )
       .run(mi2No, prd2Id, now);
-    postStockMovement({
+    await postStockMovement({
       product_id: 1,
       warehouse_id: 2,
       transaction_type: 'Material Issue',
@@ -1387,14 +1648,13 @@ export function seedIfEmpty() {
 
     // Helper to create seeded Sales Order + Invoice + Optional Dispatch + Journal
     // Sales Cycle 1: Sri Murugan Electricals — Invoiced & Fully Dispatched + Partially Paid
-    const so1No = nextDocNumber('SALES_ORDER');
+    const so1No = await nextDocNumber('SALES_ORDER');
     const so1Lines = [
       { product_id: 5, quantity: 15, unit_price: 4850, discount: 1250, tax_rate: 18 },
       { product_id: 7, quantity: 10, unit_price: 960, discount: 0, tax_rate: 18 },
     ];
     const so1Tot = computeDocumentTotals(so1Lines, false);
-    const so1Res = db
-      .prepare(
+    const so1Res = await db.prepare(
         `INSERT INTO sales_orders (order_number, party_id, order_date, expected_delivery_date, billing_address, delivery_address, subtotal, discount, tax_amount, grand_total, status, notes, created_by, created_at)
          VALUES (?, 1, '2026-11-12', '2026-11-18', '18 Mount Road, Guindy', '18 Mount Road, Guindy, Chennai - 600032', ?, ?, ?, ?, 'Invoiced', 'Standard factory project lot', 'Karthik Raj', ?)`
       )
@@ -1403,8 +1663,7 @@ export function seedIfEmpty() {
     const so1ItemIds: number[] = [];
     for (const l of so1Lines) {
       const c = computeLineTotals(l);
-      const r = db
-        .prepare(
+      const r = await db.prepare(
           `INSERT INTO sales_order_items (sales_order_id, product_id, ordered_quantity, invoiced_quantity, unit_price, discount, tax_rate, total)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
@@ -1412,9 +1671,8 @@ export function seedIfEmpty() {
       so1ItemIds.push(Number(r.lastInsertRowid));
     }
 
-    const inv1No = nextDocNumber('SALES_INVOICE');
-    const inv1Res = db
-      .prepare(
+    const inv1No = await nextDocNumber('SALES_INVOICE');
+    const inv1Res = await db.prepare(
         `INSERT INTO sales_invoices (
           invoice_number, party_id, sales_order_id, invoice_date, due_date,
           billing_address, shipping_address, subtotal, discount, taxable_amount,
@@ -1437,18 +1695,17 @@ export function seedIfEmpty() {
       );
     const inv1Id = Number(inv1Res.lastInsertRowid);
     const inv1ItemIds: number[] = [];
-    so1Lines.forEach((l, idx) => {
+    for (const [idx, l] of so1Lines.entries()) {
       const c = computeLineTotals(l);
-      const r = db
-        .prepare(
+      const r = await db.prepare(
           `INSERT INTO sales_invoice_items (invoice_id, sales_order_item_id, product_id, quantity, dispatched_quantity, unit_price, discount, tax_rate, taxable_amount, total)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(inv1Id, so1ItemIds[idx], l.product_id, l.quantity, l.quantity, l.unit_price, l.discount, l.tax_rate, c.taxable, c.total);
       inv1ItemIds.push(Number(r.lastInsertRowid));
-    });
+    }
 
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Sales',
       entry_date: '2026-11-14',
       reference_number: inv1No,
@@ -1462,9 +1719,8 @@ export function seedIfEmpty() {
     });
 
     // Dispatch 1 for Invoice 1 (Stock deducted ONLY on dispatch!)
-    const dsp1No = nextDocNumber('DISPATCH');
-    const dsp1Res = db
-      .prepare(
+    const dsp1No = await nextDocNumber('DISPATCH');
+    const dsp1Res = await db.prepare(
         `INSERT INTO dispatches (
           dispatch_number, invoice_id, party_id, dispatch_date, transporter_id,
           vehicle_number, driver_name, lr_number, eway_bill_number, delivery_address, status, remarks, created_by, created_at
@@ -1473,15 +1729,15 @@ export function seedIfEmpty() {
       )
       .run(dsp1No, inv1Id, now);
     const dsp1Id = Number(dsp1Res.lastInsertRowid);
-    db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 5, 1, 15)').run(
+    await db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 5, 1, 15)').run(
       dsp1Id,
       inv1ItemIds[0]
     );
-    db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 7, 3, 10)').run(
+    await db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 7, 3, 10)').run(
       dsp1Id,
       inv1ItemIds[1]
     );
-    postStockMovement({
+    await postStockMovement({
       product_id: 5,
       warehouse_id: 1,
       transaction_type: 'Sales Dispatch',
@@ -1493,7 +1749,7 @@ export function seedIfEmpty() {
       remarks: `Dispatched against ${inv1No}`,
       created_by: 'Vignesh Kumar',
     });
-    postStockMovement({
+    await postStockMovement({
       product_id: 7,
       warehouse_id: 3,
       transaction_type: 'Sales Dispatch',
@@ -1507,18 +1763,17 @@ export function seedIfEmpty() {
     });
 
     // Customer Collection 1 against Invoice 1 (₹60,000 partial receipt)
-    const rct1No = nextDocNumber('CUSTOMER_RECEIPT');
-    const rct1Res = db
-      .prepare(
+    const rct1No = await nextDocNumber('CUSTOMER_RECEIPT');
+    const rct1Res = await db.prepare(
         `INSERT INTO customer_receipts (receipt_number, party_id, receipt_date, amount, payment_mode, reference_number, cheque_details, remarks, created_by, created_at)
          VALUES (?, 1, '2026-11-20', 60000, 'Bank Transfer (NEFT/RTGS)', 'UTR63241988120', '', 'Part settlement against INV-2627-0001', 'Lakshmi Narayanan', ?)`
       )
       .run(rct1No, now);
-    db.prepare('INSERT INTO receipt_allocations (receipt_id, invoice_id, allocated_amount) VALUES (?, ?, 60000)').run(
+    await db.prepare('INSERT INTO receipt_allocations (receipt_id, invoice_id, allocated_amount) VALUES (?, ?, 60000)').run(
       Number(rct1Res.lastInsertRowid),
       inv1Id
     );
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Receipt',
       entry_date: '2026-11-20',
       reference_number: rct1No,
@@ -1531,14 +1786,13 @@ export function seedIfEmpty() {
     });
 
     // Sales Cycle 2: Kaveri Industrial Automation — Invoiced & PARTIALLY Dispatched (demonstrates separate partial dispatch!)
-    const so2No = nextDocNumber('SALES_ORDER');
+    const so2No = await nextDocNumber('SALES_ORDER');
     const so2Lines = [
       { product_id: 6, quantity: 20, unit_price: 3250, discount: 1000, tax_rate: 18 },
       { product_id: 8, quantity: 100, unit_price: 395, discount: 500, tax_rate: 18 },
     ];
     const so2Tot = computeDocumentTotals(so2Lines, false);
-    const so2Res = db
-      .prepare(
+    const so2Res = await db.prepare(
         `INSERT INTO sales_orders (order_number, party_id, order_date, expected_delivery_date, billing_address, delivery_address, subtotal, discount, tax_amount, grand_total, status, notes, created_by, created_at)
          VALUES (?, 2, '2026-11-22', '2026-11-30', 'Plot 74, Peelamedu', 'Plot 74, Peelamedu, Coimbatore - 641004', ?, ?, ?, ?, 'Invoiced', 'Deliver in 2 staggered lots', 'Karthik Raj', ?)`
       )
@@ -1547,8 +1801,7 @@ export function seedIfEmpty() {
     const so2ItemIds: number[] = [];
     for (const l of so2Lines) {
       const c = computeLineTotals(l);
-      const r = db
-        .prepare(
+      const r = await db.prepare(
           `INSERT INTO sales_order_items (sales_order_id, product_id, ordered_quantity, invoiced_quantity, unit_price, discount, tax_rate, total)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
@@ -1556,9 +1809,8 @@ export function seedIfEmpty() {
       so2ItemIds.push(Number(r.lastInsertRowid));
     }
 
-    const inv2No = nextDocNumber('SALES_INVOICE');
-    const inv2Res = db
-      .prepare(
+    const inv2No = await nextDocNumber('SALES_INVOICE');
+    const inv2Res = await db.prepare(
         `INSERT INTO sales_invoices (
           invoice_number, party_id, sales_order_id, invoice_date, due_date,
           billing_address, shipping_address, subtotal, discount, taxable_amount,
@@ -1581,19 +1833,18 @@ export function seedIfEmpty() {
       );
     const inv2Id = Number(inv2Res.lastInsertRowid);
     const inv2ItemIds: number[] = [];
-    so2Lines.forEach((l, idx) => {
+    for (const [idx, l] of so2Lines.entries()) {
       const c = computeLineTotals(l);
       const dispQty = idx === 0 ? 10 : 60; // partial dispatch!
-      const r = db
-        .prepare(
+      const r = await db.prepare(
           `INSERT INTO sales_invoice_items (invoice_id, sales_order_item_id, product_id, quantity, dispatched_quantity, unit_price, discount, tax_rate, taxable_amount, total)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(inv2Id, so2ItemIds[idx], l.product_id, l.quantity, dispQty, l.unit_price, l.discount, l.tax_rate, c.taxable, c.total);
       inv2ItemIds.push(Number(r.lastInsertRowid));
-    });
+    }
 
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Sales',
       entry_date: '2026-11-24',
       reference_number: inv2No,
@@ -1606,9 +1857,8 @@ export function seedIfEmpty() {
       ],
     });
 
-    const dsp2No = nextDocNumber('DISPATCH');
-    const dsp2Res = db
-      .prepare(
+    const dsp2No = await nextDocNumber('DISPATCH');
+    const dsp2Res = await db.prepare(
         `INSERT INTO dispatches (
           dispatch_number, invoice_id, party_id, dispatch_date, transporter_id,
           vehicle_number, driver_name, lr_number, eway_bill_number, delivery_address, status, remarks, created_by, created_at
@@ -1617,15 +1867,15 @@ export function seedIfEmpty() {
       )
       .run(dsp2No, inv2Id, now);
     const dsp2Id = Number(dsp2Res.lastInsertRowid);
-    db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 6, 1, 10)').run(
+    await db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 6, 1, 10)').run(
       dsp2Id,
       inv2ItemIds[0]
     );
-    db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 8, 3, 60)').run(
+    await db.prepare('INSERT INTO dispatch_items (dispatch_id, invoice_item_id, product_id, warehouse_id, quantity) VALUES (?, ?, 8, 3, 60)').run(
       dsp2Id,
       inv2ItemIds[1]
     );
-    postStockMovement({
+    await postStockMovement({
       product_id: 6,
       warehouse_id: 1,
       transaction_type: 'Sales Dispatch',
@@ -1637,7 +1887,7 @@ export function seedIfEmpty() {
       remarks: `Lot 1 partial dispatch against ${inv2No}`,
       created_by: 'Vignesh Kumar',
     });
-    postStockMovement({
+    await postStockMovement({
       product_id: 8,
       warehouse_id: 3,
       transaction_type: 'Sales Dispatch',
@@ -1651,11 +1901,10 @@ export function seedIfEmpty() {
     });
 
     // Sales Cycle 3: Deccan Power Systems (Inter-State IGST!) — Invoiced Today, PENDING Dispatch (0 stock deducted!)
-    const inv3No = nextDocNumber('SALES_INVOICE');
+    const inv3No = await nextDocNumber('SALES_INVOICE');
     const inv3Lines = [{ product_id: 5, quantity: 8, unit_price: 4850, discount: 0, tax_rate: 18 }];
     const inv3Tot = computeDocumentTotals(inv3Lines, true); // Inter-state Karnataka -> IGST!
-    const inv3Res = db
-      .prepare(
+    const inv3Res = await db.prepare(
         `INSERT INTO sales_invoices (
           invoice_number, party_id, sales_order_id, invoice_date, due_date,
           billing_address, shipping_address, subtotal, discount, taxable_amount,
@@ -1677,12 +1926,12 @@ export function seedIfEmpty() {
       );
     const inv3Id = Number(inv3Res.lastInsertRowid);
     const inv3Calc = computeLineTotals(inv3Lines[0]);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO sales_invoice_items (invoice_id, sales_order_item_id, product_id, quantity, dispatched_quantity, unit_price, discount, tax_rate, taxable_amount, total)
        VALUES (?, NULL, 5, 8, 0, 4850, 0, 18, ?, ?)`
     ).run(inv3Id, inv3Calc.taxable, inv3Calc.total);
 
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Sales',
       entry_date: '2026-11-29',
       reference_number: inv3No,
@@ -1696,14 +1945,13 @@ export function seedIfEmpty() {
     });
 
     // Pending Sales Order 3 (Southern Engineering — Approved, awaiting invoicing)
-    const so3No = nextDocNumber('SALES_ORDER');
+    const so3No = await nextDocNumber('SALES_ORDER');
     const so3Lines = [
       { product_id: 6, quantity: 12, unit_price: 3250, discount: 500, tax_rate: 18 },
       { product_id: 7, quantity: 15, unit_price: 960, discount: 0, tax_rate: 18 },
     ];
     const so3Tot = computeDocumentTotals(so3Lines, false);
-    const so3Res = db
-      .prepare(
+    const so3Res = await db.prepare(
         `INSERT INTO sales_orders (order_number, party_id, order_date, expected_delivery_date, billing_address, delivery_address, subtotal, discount, tax_amount, grand_total, status, notes, created_by, created_at)
          VALUES (?, 6, '2026-11-28', '2026-12-06', '88 West Masi Street', '88 West Masi Street, Madurai - 625001', ?, ?, ?, ?, 'Approved', 'Confirmed over telephone, ready for invoicing', 'Karthik Raj', ?)`
       )
@@ -1711,14 +1959,14 @@ export function seedIfEmpty() {
     const so3Id = Number(so3Res.lastInsertRowid);
     for (const l of so3Lines) {
       const c = computeLineTotals(l);
-      db.prepare(
+      await db.prepare(
         `INSERT INTO sales_order_items (sales_order_id, product_id, ordered_quantity, invoiced_quantity, unit_price, discount, tax_rate, total)
          VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
       ).run(so3Id, l.product_id, l.quantity, l.unit_price, l.discount, l.tax_rate, c.total);
     }
 
     // Operating Expense Voucher (Factory Power)
-    postBalancedJournal({
+    await postBalancedJournal({
       voucher_type: 'Expense',
       entry_date: '2026-11-21',
       reference_number: 'TNEB-NOV-26',
@@ -1731,88 +1979,139 @@ export function seedIfEmpty() {
     });
 
     // Follow-ups (Collection overdue, Dispatch today, Sales upcoming)
-    const fu1 = db
-      .prepare(
+    const fu1 = await db.prepare(
         `INSERT INTO followups (party_id, followup_category, communication_type, reference_type, reference_id, assigned_staff, scheduled_date, next_followup_date, priority, status, created_at)
          VALUES (1, 'Collection Follow-up', 'Telephone', 'Invoice', ?, 'Deepa Krishnan', '2026-11-26', '2026-11-28', 'High', 'Open', ?)`
       )
       .run(inv1No, now);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO followup_activities (followup_id, activity_date, discussion, outcome, next_followup_date, created_by)
        VALUES (?, '2026-11-26', 'Spoke with Ramesh Babu regarding remaining balance on INV-2627-0001 and opening dues.', 'Promised NEFT release by month end', '2026-11-28', 'Deepa Krishnan')`
     ).run(Number(fu1.lastInsertRowid));
 
-    const fu2 = db
-      .prepare(
+    const fu2 = await db.prepare(
         `INSERT INTO followups (party_id, followup_category, communication_type, reference_type, reference_id, assigned_staff, scheduled_date, next_followup_date, priority, status, created_at)
          VALUES (2, 'Dispatch Follow-up', 'Email', 'Invoice', ?, 'Deepa Krishnan', '2026-11-29', '2026-11-29', 'High', 'In Progress', ?)`
       )
       .run(inv2No, now);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO followup_activities (followup_id, activity_date, discussion, outcome, next_followup_date, created_by)
        VALUES (?, '2026-11-27', 'Sent LR copy SFC-21904 for Lot 1 and confirmed Lot 2 readiness.', 'Customer requested Lot 2 dispatch by Dec 1', '2026-11-29', 'Deepa Krishnan')`
     ).run(Number(fu2.lastInsertRowid));
 
-    const fu3 = db
-      .prepare(
+    const fu3 = await db.prepare(
         `INSERT INTO followups (party_id, followup_category, communication_type, reference_type, reference_id, assigned_staff, scheduled_date, next_followup_date, priority, status, created_at)
          VALUES (3, 'Sales Follow-up', 'Telephone', 'Invoice', ?, 'Karthik Raj', '2026-11-29', '2026-12-02', 'Normal', 'Open', ?)`
       )
       .run(inv3No, now);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO followup_activities (followup_id, activity_date, discussion, outcome, next_followup_date, created_by)
        VALUES (?, '2026-11-29', 'Confirmed Bengaluru Peenya unloading schedule and repeat order inquiry for 25 enclosures.', 'Awaiting transport booking confirmation', '2026-12-02', 'Karthik Raj')`
     ).run(Number(fu3.lastInsertRowid));
 
     // Complaints
-    const cmp1No = nextDocNumber('COMPLAINT');
-    db.prepare(
+    const cmp1No = await nextDocNumber('COMPLAINT');
+    await db.prepare(
       `INSERT INTO complaints (complaint_number, party_id, subject, description, priority, status, assigned_staff, resolution, created_at, resolved_at)
        VALUES (?, 2, 'Minor powder-coat scratch on 1 panel door', 'During unloading of Lot 1 (DSP-2627-0002), one DB12 front door had edge scuffing.', 'Normal', 'Investigating', 'Vignesh Kumar', 'Touch-up paint kit & foam corner guards scheduled with Lot 2 dispatch', ?, NULL)`
     ).run(cmp1No, now);
 
-    recordAudit('System', 'SEED', 'System', 'INIT-2627', 'Initialized SM Traders ERP with reconciled FY 2026-27 ledger & stock data');
+    await recordAudit('System', 'SEED', 'System', 'INIT-2627', 'Initialized SM Traders ERP with reconciled FY 2026-27 ledger & stock data');
   });
 
-  seedTx();
+  await seedTx();
 }
 
 // Helper: recalculate invoice payment status from allocations
-export function refreshInvoicePaymentStatus(invoiceId: number) {
-  const inv = db.prepare('SELECT grand_total, status FROM sales_invoices WHERE id = ?').get(invoiceId) as
+export async function refreshInvoicePaymentStatus(invoiceId: number) {
+  const inv = await db.prepare('SELECT grand_total, status FROM sales_invoices WHERE id = ?').get(invoiceId) as
     | { grand_total: number; status: string }
     | undefined;
   if (!inv || inv.status === 'Cancelled') return;
-  const paidRow = db
-    .prepare('SELECT COALESCE(SUM(allocated_amount), 0) as paid FROM receipt_allocations WHERE invoice_id = ?')
+  const paidRow = await db.prepare('SELECT COALESCE(SUM(allocated_amount), 0) as paid FROM receipt_allocations WHERE invoice_id = ?')
     .get(invoiceId) as { paid: number };
   const paidPaise = toPaise(paidRow.paid);
   const totalPaise = toPaise(inv.grand_total);
   const status = paidPaise <= 0 ? 'Unpaid' : paidPaise >= totalPaise ? 'Paid' : 'Partial';
-  db.prepare('UPDATE sales_invoices SET payment_status = ? WHERE id = ?').run(status, invoiceId);
+  await db.prepare('UPDATE sales_invoices SET payment_status = ? WHERE id = ?').run(status, invoiceId);
 }
 
-export function refreshInvoiceDispatchStatus(invoiceId: number) {
-  const items = db
-    .prepare('SELECT quantity, dispatched_quantity FROM sales_invoice_items WHERE invoice_id = ?')
+export async function refreshInvoiceDispatchStatus(invoiceId: number) {
+  const items = await db.prepare('SELECT quantity, dispatched_quantity FROM sales_invoice_items WHERE invoice_id = ?')
     .all(invoiceId) as Array<{ quantity: number; dispatched_quantity: number }>;
   const status = deriveInvoiceDispatchStatus(items);
-  db.prepare('UPDATE sales_invoices SET dispatch_status = ? WHERE id = ?').run(status, invoiceId);
+  await db.prepare('UPDATE sales_invoices SET dispatch_status = ? WHERE id = ?').run(status, invoiceId);
 }
 
-export function refreshBillPaymentStatus(billId: number) {
-  const bill = db.prepare('SELECT grand_total, status FROM purchase_bills WHERE id = ?').get(billId) as
+export async function refreshBillPaymentStatus(billId: number) {
+  const bill = await db.prepare('SELECT grand_total, status FROM purchase_bills WHERE id = ?').get(billId) as
     | { grand_total: number; status: string }
     | undefined;
   if (!bill || bill.status === 'Cancelled') return;
-  const paidRow = db
-    .prepare('SELECT COALESCE(SUM(allocated_amount), 0) as paid FROM payment_allocations WHERE purchase_bill_id = ?')
+  const paidRow = await db.prepare('SELECT COALESCE(SUM(allocated_amount), 0) as paid FROM payment_allocations WHERE purchase_bill_id = ?')
     .get(billId) as { paid: number };
   const paidPaise = toPaise(paidRow.paid);
   const totalPaise = toPaise(bill.grand_total);
   const status = paidPaise <= 0 ? 'Unpaid' : paidPaise >= totalPaise ? 'Paid' : 'Partial';
-  db.prepare('UPDATE purchase_bills SET payment_status = ? WHERE id = ?').run(status, billId);
+  await db.prepare('UPDATE purchase_bills SET payment_status = ? WHERE id = ?').run(status, billId);
 }
 
-initSchema();
-seedIfEmpty();
+async function ensureDatabaseExists(): Promise<void> {
+  if (process.env.USE_PG_MEM === '1') return;
+  const connectionString =
+    process.env.DATABASE_URL || 'postgresql://postgres:postgres@127.0.0.1:5432/sm_traders_erp';
+  const ssl = process.env.PG_SSL === 'true' ? { rejectUnauthorized: false } : undefined;
+
+  const probe = new pg.Client({
+    connectionString,
+    ssl,
+    connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 10000),
+  });
+  try {
+    await probe.connect();
+    await probe.query('SELECT 1');
+    return;
+  } catch (err) {
+    const pgErr = err as { code?: string };
+    if (pgErr.code !== '3D000') {
+      throw err;
+    }
+  } finally {
+    await probe.end().catch(() => {});
+  }
+
+  const parsed = new URL(connectionString);
+  const dbName = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
+  if (!dbName || !/^[a-zA-Z0-9_-]+$/.test(dbName)) {
+    throw new Error(`Invalid PostgreSQL database name "${dbName}" in DATABASE_URL`);
+  }
+  parsed.pathname = '/postgres';
+  const adminClient = new pg.Client({ connectionString: parsed.toString(), ssl });
+  try {
+    await adminClient.connect();
+    const existsRes = await adminClient.query('SELECT 1 FROM pg_database WHERE datname = $1', [dbName]);
+    if (existsRes.rowCount === 0) {
+      await adminClient.query(`CREATE DATABASE "${dbName}"`);
+      console.log(`Created PostgreSQL database "${dbName}" automatically.`);
+    }
+  } finally {
+    await adminClient.end().catch(() => {});
+  }
+}
+
+let readyPromise: Promise<void> | null = null;
+export function ensureDbReady(): Promise<void> {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await ensureDatabaseExists();
+      const pgSchema = getConfiguredSchema();
+      if (pgSchema) {
+        await db.exec(`CREATE SCHEMA IF NOT EXISTS "${pgSchema}"`);
+        await db.exec(`SET search_path TO "${pgSchema}"`);
+      }
+      await initSchema();
+      await seedIfEmpty();
+    })();
+  }
+  return readyPromise;
+}

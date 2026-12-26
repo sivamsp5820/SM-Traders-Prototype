@@ -79,9 +79,13 @@ export function SalesView({
 
   // Modal state for creating Order or Invoice
   const [modalMode, setModalMode] = useState<'order' | 'invoice' | null>(null);
+  const [invoiceType, setInvoiceType] = useState<'GST_TAX_INVOICE' | 'CASH_BILL'>('GST_TAX_INVOICE');
   const [inspectedInvoice, setInspectedInvoice] = useState<SalesInvoice | null>(null);
   const [sourceOrder, setSourceOrder] = useState<SalesOrder | null>(null);
   const [partyId, setPartyId] = useState('');
+  const [billingAddress, setBillingAddress] = useState('');
+  const [shippingAddress, setShippingAddress] = useState('');
+  const [shippingSameAsBilling, setShippingSameAsBilling] = useState(true);
   const [docDate, setDocDate] = useState('2026-11-29');
   const [dueDate, setDueDate] = useState('2026-12-29');
   const [notes, setNotes] = useState('');
@@ -103,8 +107,10 @@ export function SalesView({
       setInvoices(inv);
       setParties(pt);
       setProducts(pr);
+      return inv;
     } catch (err) {
       setError((err as Error).message);
+      return [] as SalesInvoice[];
     }
   };
 
@@ -148,10 +154,32 @@ export function SalesView({
     }
   }, [quickAction, canWrite, parties, products]);
 
+  const addDaysIso = (isoDate: string, days: number) => {
+    const dt = new Date(`${isoDate || '2026-11-29'}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return isoDate;
+    dt.setUTCDate(dt.getUTCDate() + Math.max(0, days));
+    return dt.toISOString().slice(0, 10);
+  };
+
+  const syncPartyAddresses = (p?: Party, invoiceDateOverride?: string) => {
+    const bill = p?.address || '';
+    const ship = p?.shipping_address || bill;
+    const same = !ship || ship === bill;
+    setBillingAddress(bill);
+    setShippingAddress(same ? bill : ship);
+    setShippingSameAsBilling(same);
+    if (p && modalMode === 'invoice') {
+      setDueDate(addDaysIso(invoiceDateOverride ?? docDate, p.credit_days ?? 30));
+    }
+  };
+
   const openNewOrder = () => {
     const firstProd = products.find((p) => p.product_type !== 'Raw Material') || products[0];
     setSourceOrder(null);
-    setPartyId(String(parties[0]?.id || ''));
+    setInvoiceType('GST_TAX_INVOICE');
+    const firstParty = parties[0];
+    setPartyId(String(firstParty?.id || ''));
+    syncPartyAddresses(firstParty);
     setDocDate('2026-11-29');
     setDueDate('2026-12-06');
     setNotes('');
@@ -175,9 +203,13 @@ export function SalesView({
   const openDirectInvoice = () => {
     const firstProd = products.find((p) => p.product_type !== 'Raw Material') || products[0];
     setSourceOrder(null);
-    setPartyId(String(parties[0]?.id || ''));
-    setDocDate('2026-11-29');
-    setDueDate('2026-12-29');
+    setInvoiceType('GST_TAX_INVOICE');
+    const firstParty = parties[0];
+    setPartyId(String(firstParty?.id || ''));
+    syncPartyAddresses(firstParty);
+    const today = '2026-11-29';
+    setDocDate(today);
+    setDueDate(addDaysIso(today, firstParty?.credit_days ?? 30));
     setNotes('');
     setFormErrors({});
     setLines(
@@ -214,8 +246,16 @@ export function SalesView({
     }
     setSourceOrder(order);
     setPartyId(String(order.party_id));
-    setDocDate('2026-11-29');
-    setDueDate('2026-12-29');
+    const orderParty = parties.find((p) => p.id === order.party_id);
+    const bill = order.billing_address || orderParty?.address || '';
+    const ship = order.delivery_address || orderParty?.shipping_address || bill;
+    const same = !ship || ship === bill;
+    setBillingAddress(bill);
+    setShippingAddress(same ? bill : ship);
+    setShippingSameAsBilling(same);
+    const today = '2026-11-29';
+    setDocDate(today);
+    setDueDate(addDaysIso(today, orderParty?.credit_days ?? 30));
     setNotes(`Converted from ${order.order_number}`);
     setFormErrors({});
     setLines(remaining);
@@ -266,8 +306,7 @@ export function SalesView({
     previewTotals = null;
   }
 
-  const handleSubmitDoc = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitDoc = async (shouldPrintAfterSave: boolean) => {
     setError('');
     const errs = validateLineDocumentDraft({
       party_id: partyId,
@@ -288,37 +327,59 @@ export function SalesView({
             party_id: Number(partyId),
             order_date: docDate,
             expected_delivery_date: dueDate,
+            billing_address: billingAddress,
+            delivery_address: shippingSameAsBilling ? billingAddress : shippingAddress,
+            shipping_same_as_billing: shippingSameAsBilling,
             notes,
             items: lines,
           }),
         });
         toast.success(`Sales Order ${res.order_number} created`, 'Order approved and ready to convert to invoice.');
+        setModalMode(null);
+        await loadAll();
       } else if (modalMode === 'invoice') {
-        const res = await apiRequest<{ invoice_number: string }>('/sales-invoices', {
+        const res = await apiRequest<{ id: number; invoice_number: string }>('/sales-invoices', {
           method: 'POST',
           body: JSON.stringify({
             party_id: Number(partyId),
             sales_order_id: sourceOrder?.id || null,
+            invoice_type: invoiceType,
             invoice_date: docDate,
             due_date: dueDate,
+            billing_address: billingAddress,
+            shipping_address: shippingSameAsBilling ? billingAddress : shippingAddress,
+            shipping_same_as_billing: shippingSameAsBilling,
             notes,
             items: lines,
           }),
         });
         toast.success(
           `Invoice ${res.invoice_number} posted`,
-          'Queued in Pending Dispatch. Stock deducts only upon dispatch confirmation.',
+          shouldPrintAfterSave ? 'Opening print / PDF dialog.' : 'Saved without printing.',
           { label: 'Open Dispatch Queue', onClick: onGoToDispatch }
         );
         setTab('invoices');
+        setModalMode(null);
+        const refreshedInvoices = await loadAll();
+        if (shouldPrintAfterSave) {
+          const createdInv = refreshedInvoices.find(
+            (item) => item.id === res.id || item.invoice_number === res.invoice_number
+          );
+          if (createdInv) {
+            handlePrintInvoice(createdInv, true);
+          }
+        }
       }
-      setModalMode(null);
-      await loadAll();
     } catch (err) {
       const msg = (err as Error).message;
       setError(msg);
       toast.error('Unable to save sales document', msg);
     }
+  };
+
+  const handleSubmitDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitDoc(true);
   };
 
   const handleCancelInvoice = async (inv: SalesInvoice) => {
@@ -334,15 +395,52 @@ export function SalesView({
     }
   };
 
-  const handlePrintInvoice = (inv: SalesInvoice) => {
+  const handlePrintInvoice = (inv: SalesInvoice, autoPrint = false) => {
+    const isCashBill = inv.invoice_type === 'CASH_BILL';
+    const firstTaxRate = inv.items[0]?.tax_rate ?? 5;
     onPrint({
       type: 'invoice',
-      title: 'TAX INVOICE',
+      template: isCashBill ? 'cash_bill' : 'gst_tax_invoice',
+      autoPrint,
+      title: isCashBill ? 'CASH BILL' : 'TAX INVOICE',
       docNumber: inv.invoice_number,
       date: inv.invoice_date,
       partyName: inv.party_name,
       partyAddress: inv.billing_address,
+      partyCity: inv.party_city,
+      partyState: inv.party_state,
+      partyPincode: inv.party_pincode,
+      partyShippingAddress: inv.shipping_address,
       partyGstin: inv.party_gstin,
+      partyMobile: inv.party_mobile,
+      invoiceMeta: {
+        placeOfSupply: inv.place_of_supply || `${inv.party_state || 'Tamil Nadu'} (33)`,
+        terms: `Net ${parties.find((p) => p.id === inv.party_id)?.credit_days ?? 30}`,
+        dueDate: inv.due_date,
+        buyerOrderNo: inv.order_number || undefined,
+      },
+      items: inv.items.map((it) => ({
+        name: it.product_name || '',
+        description: it.product_code ? `SKU: ${it.product_code}` : undefined,
+        hsn: it.hsn_code || '13019013',
+        qty: it.quantity,
+        unit: it.unit_name || 'Cover',
+        rate: it.unit_price,
+        cgstRate: inv.igst > 0 ? 0 : it.tax_rate / 2,
+        sgstRate: inv.igst > 0 ? 0 : it.tax_rate / 2,
+        igstRate: inv.igst > 0 ? it.tax_rate : 0,
+        amount: it.taxable_amount,
+      })),
+      taxSummary: {
+        subtotal: inv.taxable_amount,
+        cgst: inv.cgst,
+        sgst: inv.sgst,
+        igst: inv.igst,
+        roundOff: inv.round_off,
+        grandTotal: inv.grand_total,
+        cgstRate: inv.igst > 0 ? 0 : firstTaxRate / 2,
+        sgstRate: inv.igst > 0 ? 0 : firstTaxRate / 2,
+      },
       meta: [
         { label: 'Due Date', value: inv.due_date },
         { label: 'Sales Order', value: inv.order_number || 'Direct Invoice' },
@@ -372,8 +470,7 @@ export function SalesView({
         { label: 'Grand Total', value: formatINR(inv.grand_total), bold: true },
         { label: 'Balance Due', value: formatINR(inv.balance_due) },
       ],
-      footerNote:
-        'Note: Invoice posting records revenue and customer receivable only. Physical goods movement is tracked separately via Dispatch Challan.',
+      footerNote: inv.notes || 'Thanking you for Business with us. Support us to grow together.',
     });
   };
 
@@ -733,7 +830,13 @@ export function SalesView({
                 disabled={!!sourceOrder}
                 value={partyId}
                 onChange={(e) => {
-                  setPartyId(e.target.value);
+                  const nextId = e.target.value;
+                  setPartyId(nextId);
+                  const selectedParty = parties.find((p) => p.id === Number(nextId));
+                  syncPartyAddresses(selectedParty, docDate);
+                  if (selectedParty && modalMode === 'invoice') {
+                    setDueDate(addDaysIso(docDate, selectedParty.credit_days ?? 30));
+                  }
                   if (formErrors.party_id) setFormErrors((prev) => ({ ...prev, party_id: '' }));
                 }}
                 className={inputCls}
@@ -769,6 +872,79 @@ export function SalesView({
                 className={inputCls}
               />
             </Field>
+          </div>
+
+          {modalMode === 'invoice' && (
+            <Field label="Document Format (A5 Print Template)">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setInvoiceType('GST_TAX_INVOICE')}
+                  className={`px-3 py-2 rounded-md border text-xs font-semibold text-left transition-colors cursor-pointer ${
+                    invoiceType === 'GST_TAX_INVOICE'
+                      ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200'
+                      : 'erp-border erp-surface-subtle text-[var(--erp-ink-muted)]'
+                  }`}
+                >
+                  GST Tax Invoice (INV-)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInvoiceType('CASH_BILL')}
+                  className={`px-3 py-2 rounded-md border text-xs font-semibold text-left transition-colors cursor-pointer ${
+                    invoiceType === 'CASH_BILL'
+                      ? 'border-rose-600 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+                      : 'erp-border erp-surface-subtle text-[var(--erp-ink-muted)]'
+                  }`}
+                >
+                  Cash Bill + UPI QR (CASH-)
+                </button>
+              </div>
+            </Field>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Billing Address" id="sales-bill-addr">
+              <input
+                id="sales-bill-addr"
+                value={billingAddress}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setBillingAddress(val);
+                  if (shippingSameAsBilling) setShippingAddress(val);
+                }}
+                placeholder="Billing address"
+                className={inputCls}
+              />
+            </Field>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="sales-ship-addr" className="text-xs font-semibold text-[var(--erp-ink-secondary)]">
+                  Shipping Address
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--erp-ink-muted)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={shippingSameAsBilling}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setShippingSameAsBilling(checked);
+                      if (checked) setShippingAddress(billingAddress);
+                    }}
+                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  Same as billing address
+                </label>
+              </div>
+              <input
+                id="sales-ship-addr"
+                disabled={shippingSameAsBilling}
+                value={shippingSameAsBilling ? billingAddress : shippingAddress}
+                onChange={(e) => setShippingAddress(e.target.value)}
+                placeholder="Delivery / shipping address"
+                className={`${inputCls} disabled:opacity-60 disabled:cursor-not-allowed`}
+              />
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -934,8 +1110,13 @@ export function SalesView({
             <button type="button" onClick={() => setModalMode(null)} className={btnSecondary}>
               Cancel
             </button>
+            {modalMode === 'invoice' && (
+              <button type="button" onClick={() => void submitDoc(false)} className={btnSecondary}>
+                Save Only
+              </button>
+            )}
             <button type="submit" className={btnPrimary}>
-              {modalMode === 'order' ? 'Create Sales Order' : 'Post Sales Invoice'}
+              {modalMode === 'order' ? 'Create Sales Order' : 'Save & Print / PDF'}
             </button>
           </div>
         </form>

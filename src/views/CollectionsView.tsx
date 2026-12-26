@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { IndianRupee, Printer, Send } from 'lucide-react';
+import { Edit2, IndianRupee, Printer, Send } from 'lucide-react';
 import { apiRequest, exportToCsv } from '../lib/api';
 import { formatINR } from '../shared/erpEngine';
 import {
@@ -83,6 +83,53 @@ export function CollectionsView({
   const [payRemarks, setPayRemarks] = useState('');
   const [payAllocMap, setPayAllocMap] = useState<Record<number, string>>({});
   const [payErrors, setPayErrors] = useState<ValidationErrors>({});
+
+  // Edit Receipt / Payment Modal
+  const [editTarget, setEditTarget] = useState<{
+    kind: 'receipt' | 'payment';
+    id: number;
+    docNo: string;
+    date: string;
+    mode: string;
+    ref: string;
+    cheque: string;
+    remarks: string;
+  } | null>(null);
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget) return;
+    try {
+      const endpoint =
+        editTarget.kind === 'receipt'
+          ? `/customer-receipts/${editTarget.id}`
+          : `/supplier-payments/${editTarget.id}`;
+      await apiRequest(endpoint, {
+        method: 'PUT',
+        body: JSON.stringify(
+          editTarget.kind === 'receipt'
+            ? {
+                receipt_date: editTarget.date,
+                payment_mode: editTarget.mode,
+                reference_number: editTarget.ref,
+                cheque_details: editTarget.cheque,
+                remarks: editTarget.remarks,
+              }
+            : {
+                payment_date: editTarget.date,
+                payment_mode: editTarget.mode,
+                reference_number: editTarget.ref,
+                remarks: editTarget.remarks,
+              }
+        ),
+      });
+      toast.success('Updated', `${editTarget.docNo} details updated.`);
+      setEditTarget(null);
+      await loadAll();
+    } catch (err) {
+      toast.error('Update failed', (err as Error).message);
+    }
+  };
 
   const lastActionTsRef = useRef<number>(0);
 
@@ -471,14 +518,38 @@ export function CollectionsView({
                       {formatINR(r.unallocated_amount)}
                     </td>
                     <td className="py-2.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => handlePrintReceipt(r)}
-                        aria-label={`Print ${r.receipt_number}`}
-                        className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        {canWrite && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditTarget({
+                                kind: 'receipt',
+                                id: r.id,
+                                docNo: r.receipt_number,
+                                date: r.receipt_date,
+                                mode: r.payment_mode,
+                                ref: r.reference_number || '',
+                                cheque: r.cheque_details || '',
+                                remarks: r.remarks || '',
+                              })
+                            }
+                            title="Edit receipt"
+                            aria-label={`Edit ${r.receipt_number}`}
+                            className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handlePrintReceipt(r)}
+                          aria-label={`Print ${r.receipt_number}`}
+                          className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -533,6 +604,7 @@ export function CollectionsView({
                     onSort={togglePaySort}
                     align="right"
                   />
+                  <th className="py-2.5 px-4 text-right font-semibold">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--erp-border)]/70">
@@ -558,6 +630,30 @@ export function CollectionsView({
                     </td>
                     <td className="py-2.5 px-4 text-right num text-xs text-[var(--erp-ink-muted)]">
                       {formatINR(p.unallocated_amount)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      {canWrite && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditTarget({
+                              kind: 'payment',
+                              id: p.id,
+                              docNo: p.payment_number,
+                              date: p.payment_date,
+                              mode: p.payment_mode,
+                              ref: p.reference_number || '',
+                              cheque: '',
+                              remarks: p.remarks || '',
+                            })
+                          }
+                          title="Edit payment"
+                          aria-label={`Edit ${p.payment_number}`}
+                          className="p-1.5 text-[var(--erp-ink-muted)] hover:text-[var(--erp-ink)] hover:bg-[var(--erp-surface-subtle)] rounded cursor-pointer"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -646,9 +742,37 @@ export function CollectionsView({
           <div className="border erp-border rounded-md overflow-hidden">
             <div className="px-3 py-2 erp-surface-subtle border-b erp-border flex items-center justify-between gap-2 text-xs font-semibold text-[var(--erp-ink-secondary)]">
               <span>Allocate to Pending Invoices (leave blank for advance)</span>
-              <span className="num text-[11px] text-[var(--erp-ink-muted)]">
-                Allocated: {formatINR(rctAllocTotal)}
-              </span>
+              <div className="flex items-center gap-3">
+                {openInvoicesForParty.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      let rem = Number(rctAmount || 0);
+                      if (rem <= 0) {
+                        rem = openInvoicesForParty.reduce((s, inv) => s + Number(inv.balance_due), 0);
+                        setRctAmount(rem.toFixed(2));
+                      }
+                      const nextMap: Record<number, string> = {};
+                      const sorted = [...openInvoicesForParty].sort((a, b) => a.invoice_date.localeCompare(b.invoice_date));
+                      for (const inv of sorted) {
+                        if (rem <= 0) break;
+                        const take = Math.min(rem, Number(inv.balance_due));
+                        if (take > 0) {
+                          nextMap[inv.id] = take.toFixed(2);
+                          rem = Number((rem - take).toFixed(2));
+                        }
+                      }
+                      setRctAllocMap(nextMap);
+                    }}
+                    className="text-[11px] font-semibold erp-accent-text hover:underline cursor-pointer"
+                  >
+                    Auto-Match Oldest Bills
+                  </button>
+                )}
+                <span className="num text-[11px] text-[var(--erp-ink-muted)]">
+                  Allocated: {formatINR(rctAllocTotal)}
+                </span>
+              </div>
             </div>
             {rctErrors.allocations && (
               <p role="alert" className="px-3 py-1.5 text-[11px] font-medium text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 border-b erp-border">
@@ -840,6 +964,78 @@ export function CollectionsView({
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Receipt / Payment Modal */}
+      <Modal
+        open={editTarget !== null}
+        title={editTarget ? `Edit ${editTarget.docNo}` : 'Edit Transaction'}
+        subtitle="Update date, payment mode, reference / UTR, or remarks."
+        onClose={() => setEditTarget(null)}
+      >
+        {editTarget && (
+          <form onSubmit={handleSaveEdit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Date" id="edit-col-date" required>
+                <input
+                  id="edit-col-date"
+                  type="date"
+                  value={editTarget.date}
+                  onChange={(e) => setEditTarget({ ...editTarget, date: e.target.value })}
+                  className={inputCls}
+                />
+              </Field>
+              <Field label="Payment Mode" id="edit-col-mode" required>
+                <select
+                  id="edit-col-mode"
+                  value={editTarget.mode}
+                  onChange={(e) => setEditTarget({ ...editTarget, mode: e.target.value })}
+                  className={inputCls}
+                >
+                  {paymentModes.map((m) => (
+                    <option key={m.id} value={m.name}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <Field label="Bank / UPI Reference" id="edit-col-ref">
+              <input
+                id="edit-col-ref"
+                value={editTarget.ref}
+                onChange={(e) => setEditTarget({ ...editTarget, ref: e.target.value })}
+                className={inputCls}
+              />
+            </Field>
+            {editTarget.kind === 'receipt' && (
+              <Field label="Cheque Details" id="edit-col-chq">
+                <input
+                  id="edit-col-chq"
+                  value={editTarget.cheque}
+                  onChange={(e) => setEditTarget({ ...editTarget, cheque: e.target.value })}
+                  className={inputCls}
+                />
+              </Field>
+            )}
+            <Field label="Remarks" id="edit-col-rem">
+              <input
+                id="edit-col-rem"
+                value={editTarget.remarks}
+                onChange={(e) => setEditTarget({ ...editTarget, remarks: e.target.value })}
+                className={inputCls}
+              />
+            </Field>
+            <div className="pt-3 border-t erp-border flex justify-end gap-2">
+              <button type="button" onClick={() => setEditTarget(null)} className={btnSecondary}>
+                Cancel
+              </button>
+              <button type="submit" className={btnPrimary}>
+                Save Changes
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

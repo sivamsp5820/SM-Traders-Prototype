@@ -54,6 +54,13 @@ export interface Party {
   state: string;
   pincode: string;
   gstin: string;
+  legal_name?: string;
+  address_line2?: string;
+  landmark?: string;
+  gst_type?: string;
+  tax_preference?: string;
+  region_code?: string;
+  shipping_same_as_billing?: number | boolean;
   opening_balance: number;
   balance_type: BalanceType;
   credit_limit: number;
@@ -77,6 +84,7 @@ export interface Product {
   selling_price: number;
   mrp: number;
   gst_rate: number;
+  tax_preference?: string;
   reorder_level: number;
   is_active: number;
   current_stock?: number;
@@ -162,16 +170,22 @@ export interface SalesInvoiceItem {
 export interface SalesInvoice {
   id: number;
   invoice_number: string;
+  invoice_type?: 'GST_TAX_INVOICE' | 'CASH_BILL';
   party_id: number;
   party_name?: string;
   party_gstin?: string;
+  party_city?: string;
   party_state?: string;
+  party_pincode?: string;
+  party_mobile?: string;
+  place_of_supply?: string;
   sales_order_id: number | null;
   order_number?: string | null;
   invoice_date: string;
   due_date: string;
   billing_address: string;
   shipping_address: string;
+  shipping_same_as_billing?: number | boolean;
   subtotal: number;
   discount: number;
   taxable_amount: number;
@@ -218,6 +232,8 @@ export interface DispatchRecord {
   lr_number: string;
   eway_bill_number: string;
   delivery_address: string;
+  freight_type?: string;
+  total_boxes?: number;
   status: 'Dispatched' | 'In Transit' | 'Delivered' | 'Cancelled';
   remarks: string;
   created_by: string;

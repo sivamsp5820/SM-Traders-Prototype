@@ -64,6 +64,8 @@ export function DispatchView({
   const [driverName, setDriverName] = useState('');
   const [lrNumber, setLrNumber] = useState('');
   const [ewayBill, setEwayBill] = useState('');
+  const [freightType, setFreightType] = useState<'To-Pay' | 'Paid'>('To-Pay');
+  const [totalBoxes, setTotalBoxes] = useState('1');
   const [remarks, setRemarks] = useState('');
   const [lineDrafts, setLineDrafts] = useState<
     Array<{
@@ -219,6 +221,8 @@ export function DispatchView({
           lr_number: lrNumber,
           eway_bill_number: ewayBill,
           delivery_address: selectedInv.shipping_address,
+          freight_type: freightType,
+          total_boxes: Number(totalBoxes || 0),
           remarks,
           items: payloadItems,
         }),
@@ -576,6 +580,30 @@ export function DispatchView({
                 value={ewayBill}
                 onChange={(e) => setEwayBill(e.target.value)}
                 className={inputCls}
+              />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Lorry Freight" id="dsp-freight">
+              <select
+                id="dsp-freight"
+                value={freightType}
+                onChange={(e) => setFreightType(e.target.value as 'To-Pay' | 'Paid')}
+                className={inputCls}
+              >
+                <option value="To-Pay">To-Pay (Customer Pays)</option>
+                <option value="Paid">Paid (SM Traders Pays)</option>
+              </select>
+            </Field>
+            <Field label="Total No. of Boxes" id="dsp-boxes">
+              <input
+                id="dsp-boxes"
+                type="number"
+                min="0"
+                value={totalBoxes}
+                onChange={(e) => setTotalBoxes(e.target.value)}
+                className={`${inputCls} num`}
               />
             </Field>
           </div>
