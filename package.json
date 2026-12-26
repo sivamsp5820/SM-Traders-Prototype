@@ -11,6 +11,7 @@
     "deno:compile:win": "npm run build && deno compile --target x86_64-pc-windows-msvc --allow-net --allow-read --allow-write --allow-env --include dist --output dist-win/sm-traders-erp.exe server.ts",
     "build": "vite build",
     "preview": "vite preview",
+    "db:reset": "tsx src/server/resetDb.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -1034,7 +1034,8 @@ export async function initSchema() {
 
 export async function seedIfEmpty() {
   const existing = await db.prepare('SELECT COUNT(*) as c FROM parties').get() as { c: number };
-  if (existing.c > 0) return;
+  const coa = await db.prepare('SELECT COUNT(*) as c FROM chart_of_accounts').get() as { c: number };
+  if (existing.c > 0 || coa.c > 0) return;
 
   const seedTx = db.transaction(async () => {
     const now = new Date().toISOString();
